@@ -4,9 +4,9 @@ import React, { useState, useEffect } from "react";
 import { useRouter } from "next/navigation";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
-import { Camera, Image as ImageIcon, Loader2, Search, CheckCircle2, AlertCircle, Building2, Calendar, Check, X } from "lucide-react";
+import { Camera, Image as ImageIcon, Loader2, Search, CheckCircle2, AlertCircle, Building2, Calendar, Check, X, ShieldCheck, Lock } from "lucide-react";
 import { ref, uploadBytes, getDownloadURL } from "firebase/storage";
-import { collection, addDoc, serverTimestamp, query as firestoreQuery, orderBy, limit, getDocs, where, onSnapshot, doc, updateDoc, increment } from "firebase/firestore";
+import { collection, addDoc, serverTimestamp, query as firestoreQuery, orderBy, limit, getDocs, getDoc, where, onSnapshot, doc, updateDoc, increment } from "firebase/firestore";
 import { PaymentEvidencePickerModal } from "@/components/evidencias-pago/PaymentEvidencePickerModal";
 import { db, storage } from "@/lib/firebase/client";
 import { useAuth } from "@/context/AuthContext";
@@ -84,7 +84,11 @@ export default function NuevoAnticipoPage() {
 
     const unsubscribe = onSnapshot(qEv, (snap) => {
       const list = snap.docs.map(d => ({ id: d.id, ...d.data() }));
-      list.sort((a: any, b: any) => (b.date || "").localeCompare(a.date || ""));
+      list.sort((a: any, b: any) => {
+        const diff = Number(Boolean(b.confirmed)) - Number(Boolean(a.confirmed));
+        if (diff !== 0) return diff;
+        return (b.date || "").localeCompare(a.date || "");
+      });
       setClientEvidences(list);
       setLoadingEvidences(false);
     }, (err) => {
@@ -174,6 +178,10 @@ export default function NuevoAnticipoPage() {
   };
 
   const handleSelectEvidence = (ev: any) => {
+    if (!ev.confirmed) {
+      alert("No se puede usar esta evidencia porque aún no está confirmada por Tesorería.");
+      return;
+    }
     setSelectedEvidence(ev);
     setImagePreview(ev.imageUrl || null);
     setImageFile(null);
@@ -224,9 +232,26 @@ export default function NuevoAnticipoPage() {
       alert("Debes seleccionar una cuenta bancaria.");
       return;
     }
+    if (selectedEvidence && !selectedEvidence.confirmed) {
+      alert("No se puede crear un anticipo a partir de una evidencia que no está confirmada por Tesorería.");
+      return;
+    }
     
     setIsSubmitting(true);
     try {
+      if (selectedEvidence && companyId) {
+        const freshEvSnap = await getDoc(doc(db, "companies", companyId, "payment_evidences", selectedEvidence.id));
+        if (!freshEvSnap.exists() || !freshEvSnap.data().confirmed) {
+          alert("La evidencia seleccionada aún no está confirmada por Tesorería. No se puede crear el anticipo.");
+          setIsSubmitting(false);
+          return;
+        }
+        if (freshEvSnap.data().status === "linked") {
+          alert("La evidencia seleccionada ya está vinculada a otro anticipo.");
+          setIsSubmitting(false);
+          return;
+        }
+      }
       let finalImageUrl = "";
       
       if (imageFile) {
@@ -438,14 +463,18 @@ export default function NuevoAnticipoPage() {
                   <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
                     {clientEvidences.map((ev) => {
                       const isSelected = selectedEvidence?.id === ev.id;
+                      const isConfirmed = Boolean(ev.confirmed);
                       return (
                         <div
                           key={ev.id}
-                          onClick={() => handleSelectEvidence(ev)}
-                          className={`p-2.5 rounded-xl border transition-all cursor-pointer flex items-center gap-3 ${
-                            isSelected
-                              ? "bg-indigo-50 border-indigo-500 ring-2 ring-indigo-200 shadow-sm"
-                              : "bg-white hover:bg-slate-50 border-slate-200 hover:border-indigo-300"
+                          onClick={() => isConfirmed && handleSelectEvidence(ev)}
+                          title={isConfirmed ? "Seleccionar evidencia confirmada" : "Pendiente de confirmación por Tesorería"}
+                          className={`p-2.5 rounded-xl border transition-all flex items-center gap-3 ${
+                            !isConfirmed
+                              ? "bg-slate-100/80 border-slate-200 opacity-70 cursor-not-allowed"
+                              : isSelected
+                              ? "bg-indigo-50 border-indigo-500 ring-2 ring-indigo-200 shadow-sm cursor-pointer"
+                              : "bg-white hover:bg-slate-50 border-slate-200 hover:border-indigo-300 cursor-pointer"
                           }`}
                         >
                           <div className="w-14 h-14 rounded-lg overflow-hidden bg-slate-900 shrink-0 border border-slate-200">
@@ -460,9 +489,17 @@ export default function NuevoAnticipoPage() {
                               <span className="font-bold text-slate-800">
                                 {ev.amount ? formatMoney(ev.amount) : "Sin monto"}
                               </span>
-                              {isSelected && (
+                              {isSelected ? (
                                 <span className="bg-indigo-600 text-white text-[10px] px-1.5 py-0.5 rounded-md font-semibold flex items-center gap-1">
                                   <Check className="w-3 h-3" /> Usando
+                                </span>
+                              ) : isConfirmed ? (
+                                <span className="bg-emerald-50 text-emerald-700 border border-emerald-200 text-[10px] px-1.5 py-0.5 rounded-md font-semibold flex items-center gap-1">
+                                  <ShieldCheck className="w-3 h-3" /> Confirmada
+                                </span>
+                              ) : (
+                                <span className="bg-amber-50 text-amber-700 border border-amber-200 text-[10px] px-1.5 py-0.5 rounded-md font-semibold flex items-center gap-1">
+                                  <Lock className="w-3 h-3" /> Por confirmar
                                 </span>
                               )}
                             </div>
@@ -711,6 +748,7 @@ export default function NuevoAnticipoPage() {
         isOpen={isPickerModalOpen}
         onClose={() => setIsPickerModalOpen(false)}
         clientId={selectedClient?.id}
+        requireConfirmed={true}
         onSelectEvidence={handleSelectEvidence}
       />
     </div>

@@ -4,13 +4,14 @@ import React, { useState, useEffect } from "react";
 import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogDescription, DialogFooter } from "@/components/ui/dialog";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
-import { PlusCircle, Check, Loader2, AlertCircle, Building2, User, Landmark, CreditCard, Eye, ExternalLink } from "lucide-react";
+import { PlusCircle, Check, Loader2, AlertCircle, Building2, User, Landmark, CreditCard, Eye, ExternalLink, Lock } from "lucide-react";
 import {
   collection,
   query as firestoreQuery,
   orderBy,
   limit,
   getDocs,
+  getDoc,
   doc,
   addDoc,
   updateDoc,
@@ -103,11 +104,18 @@ export function PaymentEvidenceLinkModal({
 
   if (!evidence) return null;
 
+  const isConfirmed = Boolean(evidence.confirmed);
+
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setErrorMessage("");
 
     if (!companyId || !evidence) return;
+
+    if (!evidence.confirmed) {
+      setErrorMessage("Esta evidencia aún no está confirmada por Tesorería. No se puede crear un anticipo.");
+      return;
+    }
 
     const parsedAmount = parseFloat(amount);
     if (isNaN(parsedAmount) || parsedAmount <= 0) {
@@ -122,6 +130,22 @@ export function PaymentEvidenceLinkModal({
 
     setIsSubmitting(true);
     try {
+      // 0. Validar directamente en Firestore que siga confirmada y disponible
+      const freshSnap = await getDoc(doc(db, "companies", companyId, "payment_evidences", evidence.id));
+      if (!freshSnap.exists()) {
+        setErrorMessage("No se encontró la evidencia de pago.");
+        return;
+      }
+      const freshData = freshSnap.data();
+      if (!freshData.confirmed) {
+        setErrorMessage("Esta evidencia aún no ha sido confirmada por Tesorería. No se puede crear un anticipo.");
+        return;
+      }
+      if (freshData.status === "linked") {
+        setErrorMessage("Esta evidencia ya fue vinculada a otro anticipo.");
+        return;
+      }
+
       // 1. Obtener el siguiente folio consecutivo
       let nextFolio = 1;
       const qFolio = firestoreQuery(
@@ -223,6 +247,18 @@ export function PaymentEvidenceLinkModal({
             Verifica los datos precargados del comprobante para registrar el nuevo anticipo.
           </DialogDescription>
         </DialogHeader>
+
+        {!isConfirmed && (
+          <div className="bg-amber-50 border border-amber-300 text-amber-900 text-xs p-3 rounded-xl flex items-start gap-2.5">
+            <Lock className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
+            <div>
+              <p className="font-bold">Evidencia pendiente de confirmación por Tesorería</p>
+              <p className="text-[11px] text-amber-800 mt-0.5">
+                El sistema no permite crear anticipos hasta que dirección o administración confirme que el dinero fue recibido.
+              </p>
+            </div>
+          </div>
+        )}
 
         {errorMessage && (
           <div className="bg-rose-50 border border-rose-200 text-rose-700 text-xs p-3 rounded-lg flex items-center gap-2">
@@ -414,7 +450,7 @@ export function PaymentEvidenceLinkModal({
             </Button>
             <Button
               type="submit"
-              disabled={isSubmitting}
+              disabled={isSubmitting || !isConfirmed}
               className="rounded-xl flex-1 sm:flex-none bg-indigo-600 hover:bg-indigo-700 text-white font-bold text-xs gap-2 shadow"
             >
               {isSubmitting ? (

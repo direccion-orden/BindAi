@@ -125,6 +125,9 @@ export function PaymentEvidenceUploadModal({
         amount: amount ? parseFloat(amount) : null,
         notes: notes.trim(),
         status: "available", // available | linked
+        confirmed: false,
+        confirmedAt: null,
+        confirmedBy: null,
         linkedTo: null,
         createdBy: user?.email || "Usuario",
         createdAt: serverTimestamp(),

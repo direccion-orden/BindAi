@@ -4,7 +4,7 @@ import React, { useState, useEffect } from "react";
 import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogDescription, DialogFooter } from "@/components/ui/dialog";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
-import { Camera, Search, Loader2, Check, Calendar, Building2 } from "lucide-react";
+import { Camera, Search, Loader2, Check, Calendar, Building2, ShieldCheck, Lock } from "lucide-react";
 import { collection, query, where, getDocs } from "firebase/firestore";
 import { db } from "@/lib/firebase/client";
 import { useAuth } from "@/context/AuthContext";
@@ -14,6 +14,7 @@ interface PaymentEvidencePickerModalProps {
   isOpen: boolean;
   onClose: () => void;
   clientId?: string;
+  requireConfirmed?: boolean;
   onSelectEvidence: (evidence: any) => void;
 }
 
@@ -21,6 +22,7 @@ export function PaymentEvidencePickerModal({
   isOpen,
   onClose,
   clientId,
+  requireConfirmed = false,
   onSelectEvidence,
 }: PaymentEvidencePickerModalProps) {
   const { companyId } = useAuth();
@@ -55,7 +57,13 @@ export function PaymentEvidencePickerModal({
       }
       const snap = await getDocs(q);
       const list = snap.docs.map((d) => ({ id: d.id, ...d.data() }));
-      list.sort((a: any, b: any) => (b.date || "").localeCompare(a.date || ""));
+      list.sort((a: any, b: any) => {
+        if (requireConfirmed) {
+          const diff = Number(Boolean(b.confirmed)) - Number(Boolean(a.confirmed));
+          if (diff !== 0) return diff;
+        }
+        return (b.date || "").localeCompare(a.date || "");
+      });
       setEvidences(list);
     } catch (err) {
       console.error("Error al cargar evidencias disponibles:", err);
@@ -81,7 +89,9 @@ export function PaymentEvidencePickerModal({
             Seleccionar Evidencia de Pago Disponible
           </DialogTitle>
           <DialogDescription className="text-xs text-muted-foreground">
-            Elige una foto de comprobante cargada previamente por el equipo.
+            {requireConfirmed
+              ? "Elige una foto de comprobante confirmada por Tesorería (dirección o administración)."
+              : "Elige una foto de comprobante cargada previamente por el equipo."}
           </DialogDescription>
         </DialogHeader>
 
@@ -117,10 +127,17 @@ export function PaymentEvidencePickerModal({
             </div>
           ) : filtered.length > 0 ? (
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 max-h-96 overflow-y-auto pr-1">
-              {filtered.map((ev) => (
+              {filtered.map((ev) => {
+                const isConfirmed = Boolean(ev.confirmed);
+                const isBlocked = requireConfirmed && !isConfirmed;
+                return (
                 <div
                   key={ev.id}
-                  className="p-3 bg-white border border-slate-200 hover:border-indigo-500 rounded-xl flex flex-col justify-between transition hover:shadow-md space-y-2 group"
+                  className={`p-3 rounded-xl flex flex-col justify-between transition space-y-2 group border ${
+                    isBlocked
+                      ? "bg-slate-50/90 border-slate-200 opacity-80"
+                      : "bg-white border-slate-200 hover:border-indigo-500 hover:shadow-md"
+                  }`}
                 >
                   <div className="flex gap-3">
                     <div className="w-20 h-20 rounded-lg overflow-hidden bg-slate-900 shrink-0 border border-slate-100 flex items-center justify-center">
@@ -147,6 +164,17 @@ export function PaymentEvidencePickerModal({
                           {formatMoney(ev.amount)}
                         </p>
                       )}
+                      {isConfirmed ? (
+                        <span className="inline-flex items-center gap-1 text-[10px] font-bold text-emerald-700 bg-emerald-50 border border-emerald-200 px-1.5 py-0.5 rounded-md">
+                          <ShieldCheck className="w-2.5 h-2.5" />
+                          Confirmada
+                        </span>
+                      ) : (
+                        <span className="inline-flex items-center gap-1 text-[10px] font-bold text-amber-700 bg-amber-50 border border-amber-200 px-1.5 py-0.5 rounded-md">
+                          <Lock className="w-2.5 h-2.5" />
+                          Por confirmar
+                        </span>
+                      )}
                     </div>
                   </div>
 
@@ -159,17 +187,33 @@ export function PaymentEvidencePickerModal({
                   <Button
                     type="button"
                     size="sm"
+                    disabled={isBlocked}
                     onClick={() => {
+                      if (isBlocked) return;
                       onSelectEvidence(ev);
                       onClose();
                     }}
-                    className="w-full rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white font-bold text-xs gap-1.5 h-8 shadow-sm"
+                    className={`w-full rounded-lg font-bold text-xs gap-1.5 h-8 ${
+                      isBlocked
+                        ? "bg-slate-200 text-slate-500 cursor-not-allowed hover:bg-slate-200"
+                        : "bg-indigo-600 hover:bg-indigo-700 text-white shadow-sm"
+                    }`}
                   >
-                    <Check className="w-3.5 h-3.5" />
-                    Seleccionar esta Foto
+                    {isBlocked ? (
+                      <>
+                        <Lock className="w-3.5 h-3.5" />
+                        Requiere confirmación (Tesorería)
+                      </>
+                    ) : (
+                      <>
+                        <Check className="w-3.5 h-3.5" />
+                        Seleccionar esta Foto
+                      </>
+                    )}
                   </Button>
                 </div>
-              ))}
+                );
+              })}
             </div>
           ) : (
             <div className="p-8 text-center text-xs text-slate-400 bg-slate-50 rounded-xl border border-slate-100">

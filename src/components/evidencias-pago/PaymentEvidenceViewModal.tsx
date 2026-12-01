@@ -3,7 +3,7 @@
 import React from "react";
 import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogFooter } from "@/components/ui/dialog";
 import { Button } from "@/components/ui/button";
-import { ExternalLink, Calendar, Building2, User, CheckCircle2, Clock, DollarSign, FileText } from "lucide-react";
+import { ExternalLink, Calendar, Building2, User, CheckCircle2, Clock, DollarSign, FileText, ShieldCheck, Lock } from "lucide-react";
 import { formatMoney } from "@/lib/utils";
 
 interface PaymentEvidenceViewModalProps {
@@ -16,6 +16,7 @@ export function PaymentEvidenceViewModal({ evidence, isOpen, onClose }: PaymentE
   if (!evidence) return null;
 
   const isLinked = evidence.status === "linked";
+  const isConfirmed = Boolean(evidence.confirmed);
 
   return (
     <Dialog open={isOpen} onOpenChange={(open) => { if (!open) onClose(); }}>
@@ -100,6 +101,30 @@ export function PaymentEvidenceViewModal({ evidence, isOpen, onClose }: PaymentE
                 </p>
               </div>
             )}
+
+            <div className="col-span-1 sm:col-span-2 space-y-1 pt-1 border-t border-slate-200/60">
+              <span className="text-[10px] uppercase font-bold text-slate-400 tracking-wider flex items-center gap-1">
+                <ShieldCheck className="w-3 h-3" /> Confirmación Tesorería
+              </span>
+              {isConfirmed ? (
+                <div className="flex items-center justify-between bg-emerald-50 text-emerald-800 px-3 py-2 rounded-lg border border-emerald-200">
+                  <span className="font-bold flex items-center gap-1.5">
+                    <ShieldCheck className="w-4 h-4 text-emerald-600" />
+                    Confirmada por {evidence.confirmedBy || "Tesorería"}
+                  </span>
+                  {evidence.confirmedAt && (
+                    <span className="text-[10px] text-emerald-700">
+                      {new Date(evidence.confirmedAt).toLocaleString()}
+                    </span>
+                  )}
+                </div>
+              ) : (
+                <div className="flex items-center gap-1.5 bg-amber-50 text-amber-800 px-3 py-2 rounded-lg border border-amber-200 font-semibold">
+                  <Lock className="w-3.5 h-3.5 text-amber-600" />
+                  Pendiente de confirmación por Tesorería (dirección o administración)
+                </div>
+              )}
+            </div>
 
             <div className="col-span-1 sm:col-span-2 text-[10px] text-slate-400 flex items-center justify-between pt-1">
               <span>Subido por: {evidence.createdBy || "Desconocido"}</span>

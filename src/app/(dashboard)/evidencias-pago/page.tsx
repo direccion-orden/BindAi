@@ -23,9 +23,11 @@ import {
   RefreshCw,
   X,
   ExternalLink,
-  DollarSign
+  DollarSign,
+  ShieldCheck,
+  Lock
 } from "lucide-react";
-import { collection, query, orderBy, onSnapshot, getDocs, doc, deleteDoc } from "firebase/firestore";
+import { collection, query, orderBy, onSnapshot, getDocs, doc, deleteDoc, updateDoc, serverTimestamp } from "firebase/firestore";
 import { ref as storageRef, deleteObject } from "firebase/storage";
 import { db, storage } from "@/lib/firebase/client";
 import { useAuth } from "@/context/AuthContext";
@@ -34,9 +36,12 @@ import { PaymentEvidenceUploadModal } from "@/components/evidencias-pago/Payment
 import { PaymentEvidenceViewModal } from "@/components/evidencias-pago/PaymentEvidenceViewModal";
 import { PaymentEvidenceEditModal } from "@/components/evidencias-pago/PaymentEvidenceEditModal";
 import { PaymentEvidenceLinkModal } from "@/components/evidencias-pago/PaymentEvidenceLinkModal";
+import { canConfirmPaymentEvidence } from "@/lib/permissions/treasury";
 
 function EvidenciasPagoContent() {
-  const { companyId } = useAuth();
+  const { user, companyId } = useAuth();
+  const canConfirmTreasury = canConfirmPaymentEvidence(user?.email);
+  const [confirmingId, setConfirmingId] = useState<string | null>(null);
 
   const [evidences, setEvidences] = useState<any[]>([]);
   const [loading, setLoading] = useState(true);
@@ -198,7 +203,11 @@ function EvidenciasPagoContent() {
       }
 
       // Estado
-      if (selectedStatusFilter !== "all" && ev.status !== selectedStatusFilter) {
+      if (selectedStatusFilter === "unconfirmed") {
+        if (Boolean(ev.confirmed) || ev.status === "linked") return false;
+      } else if (selectedStatusFilter === "confirmed_available") {
+        if (!ev.confirmed || ev.status !== "available") return false;
+      } else if (selectedStatusFilter !== "all" && ev.status !== selectedStatusFilter) {
         return false;
       }
 
@@ -213,10 +222,45 @@ function EvidenciasPagoContent() {
   // Contadores
   const stats = useMemo(() => {
     const total = evidences.length;
-    const available = evidences.filter((e) => e.status === "available").length;
+    const unconfirmed = evidences.filter((e) => !e.confirmed && e.status !== "linked").length;
+    const confirmedAvailable = evidences.filter((e) => Boolean(e.confirmed) && e.status === "available").length;
     const linked = evidences.filter((e) => e.status === "linked").length;
-    return { total, available, linked };
+    return { total, unconfirmed, confirmedAvailable, linked };
   }, [evidences]);
+
+  // Confirmar o desconfirmar recepción de dinero (Solo Tesorería: dirección/administración)
+  const handleToggleConfirm = async (ev: any) => {
+    if (!companyId || !canConfirmTreasury) return;
+    const isCurrentlyConfirmed = Boolean(ev.confirmed);
+    const isLinked = ev.status === "linked";
+
+    if (isCurrentlyConfirmed && isLinked) {
+      alert("No se puede quitar la confirmación porque esta evidencia ya está vinculada a un anticipo.");
+      return;
+    }
+
+    if (isCurrentlyConfirmed) {
+      if (!confirm(`¿Deseas quitar la confirmación de tesorería del comprobante de ${ev.clientName}?`)) {
+        return;
+      }
+    }
+
+    setConfirmingId(ev.id);
+    try {
+      const nextConfirmed = !isCurrentlyConfirmed;
+      await updateDoc(doc(db, "companies", companyId, "payment_evidences", ev.id), {
+        confirmed: nextConfirmed,
+        confirmedAt: nextConfirmed ? new Date().toISOString() : null,
+        confirmedBy: nextConfirmed ? (user?.email || "Tesorería") : null,
+        updatedAt: serverTimestamp(),
+      });
+    } catch (err) {
+      console.error("Error al actualizar confirmación:", err);
+      alert("Ocurrió un error al actualizar la confirmación de tesorería.");
+    } finally {
+      setConfirmingId(null);
+    }
+  };
 
   // Eliminar evidencia
   const handleDeleteEvidence = async (ev: any) => {
@@ -291,7 +335,7 @@ function EvidenciasPagoContent() {
       )}
 
       {/* KPI METRIC CARDS */}
-      <div className="grid grid-cols-3 gap-3">
+      <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
         <div className="bg-white p-3 sm:p-4 rounded-xl border border-slate-200/80 shadow-sm flex items-center justify-between">
           <div>
             <span className="text-[10px] sm:text-xs uppercase font-bold text-slate-400 tracking-wider">
@@ -304,15 +348,27 @@ function EvidenciasPagoContent() {
           </div>
         </div>
 
+        <div className="bg-white p-3 sm:p-4 rounded-xl border border-amber-100 shadow-sm flex items-center justify-between">
+          <div>
+            <span className="text-[10px] sm:text-xs uppercase font-bold text-amber-600 tracking-wider">
+              Por Confirmar
+            </span>
+            <p className="text-xl sm:text-2xl font-black text-amber-700">{stats.unconfirmed}</p>
+          </div>
+          <div className="p-2 sm:p-2.5 rounded-xl bg-amber-50 text-amber-600">
+            <Clock className="w-4 h-4 sm:w-5 sm:h-5" />
+          </div>
+        </div>
+
         <div className="bg-white p-3 sm:p-4 rounded-xl border border-emerald-100 shadow-sm flex items-center justify-between">
           <div>
             <span className="text-[10px] sm:text-xs uppercase font-bold text-emerald-600 tracking-wider">
-              Disponibles
+              Confirmadas / Listas
             </span>
-            <p className="text-xl sm:text-2xl font-black text-emerald-700">{stats.available}</p>
+            <p className="text-xl sm:text-2xl font-black text-emerald-700">{stats.confirmedAvailable}</p>
           </div>
           <div className="p-2 sm:p-2.5 rounded-xl bg-emerald-50 text-emerald-600">
-            <Clock className="w-4 h-4 sm:w-5 sm:h-5" />
+            <ShieldCheck className="w-4 h-4 sm:w-5 sm:h-5" />
           </div>
         </div>
 
@@ -378,6 +434,8 @@ function EvidenciasPagoContent() {
             className="flex h-9 w-full rounded-xl border border-input bg-background px-3 py-1.5 text-xs outline-none focus:ring-2 focus:ring-indigo-500"
           >
             <option value="all">Todos los estados</option>
+            <option value="unconfirmed">Por confirmar (Tesorería)</option>
+            <option value="confirmed_available">Confirmadas (Listas para anticipo)</option>
             <option value="available">Disponibles (Sin relacionar)</option>
             <option value="linked">Relacionados a anticipo</option>
           </select>
@@ -478,6 +536,7 @@ function EvidenciasPagoContent() {
                   <th className="py-3 px-4">Cliente</th>
                   <th className="py-3 px-4">Sucursal</th>
                   <th className="py-3 px-3 text-right">Monto</th>
+                  <th className="py-3 px-3 text-center">Tesorería</th>
                   <th className="py-3 px-3 text-center">Estatus</th>
                   <th className="py-3 px-4">Referencia / Creado por</th>
                   <th className="py-3 px-4 text-center">Acciones</th>
@@ -486,6 +545,9 @@ function EvidenciasPagoContent() {
               <tbody className="divide-y divide-slate-100">
                 {filteredEvidences.map((ev) => {
                   const isLinked = ev.status === "linked";
+                  const isConfirmed = Boolean(ev.confirmed);
+                  const isToggling = confirmingId === ev.id;
+                  const canCreateAnticipo = !isLinked && isConfirmed;
                   return (
                     <tr key={ev.id} className="hover:bg-slate-50/80 transition-colors group">
                       {/* Fecha */}
@@ -528,6 +590,36 @@ function EvidenciasPagoContent() {
                         {ev.amount ? formatMoney(ev.amount) : <span className="text-slate-400 font-normal">-</span>}
                       </td>
 
+                      {/* Estatus Tesorería (solo visual) */}
+                      <td className="py-3 px-3 text-center whitespace-nowrap">
+                        {isConfirmed ? (
+                          <div className="inline-flex flex-col items-center">
+                            <span
+                              className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[11px] font-bold bg-emerald-50 text-emerald-700 border border-emerald-200"
+                              title={`Confirmada por ${ev.confirmedBy || "Tesorería"}${
+                                ev.confirmedAt ? ` el ${new Date(ev.confirmedAt).toLocaleString()}` : ""
+                              }`}
+                            >
+                              <ShieldCheck className="w-3 h-3 text-emerald-600" />
+                              Confirmada
+                            </span>
+                            {ev.confirmedBy && (
+                              <span className="text-[9px] text-slate-400 mt-0.5">
+                                {ev.confirmedBy.split("@")[0]}
+                              </span>
+                            )}
+                          </div>
+                        ) : (
+                          <span
+                            className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[11px] font-bold bg-amber-50 text-amber-700 border border-amber-200"
+                            title="Pendiente de confirmación. Solo direccion@ordendelascosas.com o administracion@ordendelascosas.com pueden confirmar pagos."
+                          >
+                            <Lock className="w-3 h-3 text-amber-600" />
+                            Por confirmar
+                          </span>
+                        )}
+                      </td>
+
                       {/* Estatus */}
                       <td className="py-3 px-3 text-center whitespace-nowrap">
                         {isLinked ? (
@@ -567,17 +659,57 @@ function EvidenciasPagoContent() {
                             <Eye className="w-4 h-4" />
                           </button>
 
+                          {/* 1b. Botón Confirmar Pago (Solo Tesorería) */}
+                          {canConfirmTreasury && (
+                            <button
+                              type="button"
+                              onClick={() => handleToggleConfirm(ev)}
+                              disabled={isToggling || (isConfirmed && isLinked)}
+                              className={`p-1.5 rounded-lg transition ${
+                                isToggling
+                                  ? "text-slate-400 cursor-wait"
+                                  : isConfirmed
+                                  ? isLinked
+                                    ? "text-emerald-600 cursor-default"
+                                    : "text-emerald-600 hover:text-emerald-700 hover:bg-emerald-50"
+                                  : "text-amber-600 hover:text-emerald-600 hover:bg-emerald-50"
+                              }`}
+                              title={
+                                isConfirmed
+                                  ? isLinked
+                                    ? `Confirmada por ${ev.confirmedBy || "Tesorería"} (vinculada a anticipo)`
+                                    : `Confirmada por ${ev.confirmedBy || "Tesorería"} (clic para revertir)`
+                                  : "Confirmar recepción de dinero (Tesorería)"
+                              }
+                            >
+                              {isToggling ? (
+                                <Loader2 className="w-4 h-4 animate-spin" />
+                              ) : (
+                                <ShieldCheck className="w-4 h-4" />
+                              )}
+                            </button>
+                          )}
+
                           {/* 2. Botón Crear Anticipo */}
                           <button
                             type="button"
-                            onClick={() => setSelectedEvidenceForLink(ev)}
-                            disabled={isLinked}
+                            onClick={() => {
+                              if (!canCreateAnticipo) return;
+                              setSelectedEvidenceForLink(ev);
+                            }}
+                            disabled={!canCreateAnticipo}
                             className={`p-1.5 rounded-lg transition ${
-                              isLinked
-                                ? "text-slate-300 cursor-not-allowed"
-                                : "text-emerald-600 hover:text-emerald-700 hover:bg-emerald-50"
+                              canCreateAnticipo
+                                ? "text-emerald-600 hover:text-emerald-700 hover:bg-emerald-50"
+                                : "text-slate-300 cursor-not-allowed"
                             }`}
-                            title={isLinked ? `Anticipo ANT-${ev.linkedTo?.anticipoFolio || ""} ya creado` : "Crear Anticipo con este comprobante"}
+                            title={
+                              isLinked
+                                ? `Anticipo ANT-${ev.linkedTo?.anticipoFolio || ""} ya creado`
+                                : !isConfirmed
+                                ? "Requiere confirmación de tesorería antes de crear un anticipo"
+                                : "Crear Anticipo con este comprobante"
+                            }
                           >
                             <PlusCircle className="w-4 h-4" />
                           </button>
@@ -616,6 +748,9 @@ function EvidenciasPagoContent() {
           <div className="block md:hidden space-y-3">
             {filteredEvidences.map((ev) => {
               const isLinked = ev.status === "linked";
+              const isConfirmed = Boolean(ev.confirmed);
+              const isToggling = confirmingId === ev.id;
+              const canCreateAnticipo = !isLinked && isConfirmed;
               return (
                 <div
                   key={ev.id}
@@ -677,8 +812,38 @@ function EvidenciasPagoContent() {
                     </p>
                   )}
 
+                  {/* Estatus / Acción Confirmación Tesorería en móvil */}
+                  <div className="flex items-center justify-between gap-2 pt-1.5 border-t border-slate-100">
+                    {isConfirmed ? (
+                      <span className="inline-flex items-center gap-1 text-[11px] font-bold text-emerald-700 bg-emerald-50 border border-emerald-200 px-2.5 py-1 rounded-lg">
+                        <ShieldCheck className="w-3.5 h-3.5 text-emerald-600" />
+                        Confirmada ({ev.confirmedBy ? ev.confirmedBy.split("@")[0] : "Tesorería"})
+                      </span>
+                    ) : (
+                      <span className="inline-flex items-center gap-1 text-[11px] font-bold text-amber-700 bg-amber-50 border border-amber-200 px-2.5 py-1 rounded-lg">
+                        <Lock className="w-3.5 h-3.5 text-amber-600" />
+                        Por confirmar (Tesorería)
+                      </span>
+                    )}
+
+                    {canConfirmTreasury && !(isConfirmed && isLinked) && (
+                      <button
+                        type="button"
+                        onClick={() => handleToggleConfirm(ev)}
+                        disabled={isToggling}
+                        className={`px-2.5 py-1 rounded-lg text-[11px] font-bold transition active:scale-95 ${
+                          isConfirmed
+                            ? "bg-slate-100 hover:bg-slate-200 text-slate-600"
+                            : "bg-amber-500 hover:bg-emerald-600 text-white shadow-xs"
+                        }`}
+                      >
+                        {isToggling ? "..." : isConfirmed ? "Revertir" : "Confirmar"}
+                      </button>
+                    )}
+                  </div>
+
                   {/* Botones de acción en móvil */}
-                  <div className="grid grid-cols-3 gap-1.5 pt-2 border-t border-slate-100">
+                  <div className="grid grid-cols-3 gap-1.5 pt-1">
                     <button
                       type="button"
                       onClick={() => setSelectedEvidenceForView(ev)}
@@ -690,16 +855,23 @@ function EvidenciasPagoContent() {
 
                     <button
                       type="button"
-                      onClick={() => setSelectedEvidenceForLink(ev)}
-                      disabled={isLinked}
+                      onClick={() => {
+                        if (!canCreateAnticipo) return;
+                        setSelectedEvidenceForLink(ev);
+                      }}
+                      disabled={!canCreateAnticipo}
                       className={`flex items-center justify-center gap-1.5 py-2 px-1 rounded-xl text-xs font-semibold transition active:scale-95 ${
-                        isLinked
-                          ? "bg-slate-50 text-slate-400 cursor-not-allowed"
-                          : "bg-emerald-600 hover:bg-emerald-700 text-white font-bold shadow-sm"
+                        canCreateAnticipo
+                          ? "bg-emerald-600 hover:bg-emerald-700 text-white font-bold shadow-sm"
+                          : "bg-slate-100 text-slate-400 cursor-not-allowed"
                       }`}
                     >
                       <PlusCircle className="w-3.5 h-3.5" />
-                      {isLinked ? `ANT-${ev.linkedTo?.anticipoFolio || ""}` : "Crear Anticipo"}
+                      {isLinked
+                        ? `ANT-${ev.linkedTo?.anticipoFolio || ""}`
+                        : !isConfirmed
+                        ? "Sin confirmar"
+                        : "Crear Anticipo"}
                     </button>
 
                     <button

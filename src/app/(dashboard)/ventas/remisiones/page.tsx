@@ -9,13 +9,16 @@ import { getNextSequence } from "@/lib/firebase/counters";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import Link from "next/link";
+import { ClientNameWithNumber } from "@/components/ventas/ClientNameWithNumber";
 
 interface Remission {
   id: string;
   remissionNumber: string;
   orderId: string;
   orderNumber: string;
+  clientId?: string;
   clientName: string;
+  clientNumber?: string | number;
   totalAmount: number;
   status: string; // 'activa', 'facturada', 'cancelada'
   createdAt: string;
@@ -249,7 +252,8 @@ export default function RemisionesPage() {
       const term = searchTerm.toLowerCase();
       const matchesFolio = remission.remissionNumber ? String(remission.remissionNumber).toLowerCase().includes(term) : false;
       const matchesClient = remission.clientName ? String(remission.clientName).toLowerCase().includes(term) : false;
-      if (!matchesFolio && !matchesClient) return false;
+      const matchesClientNum = remission.clientNumber ? String(remission.clientNumber).toLowerCase().includes(term) : false;
+      if (!matchesFolio && !matchesClient && !matchesClientNum) return false;
     }
     // 2. Status filter
     if (statusFilter !== "all" && remission.status !== statusFilter) {
@@ -573,8 +577,8 @@ export default function RemisionesPage() {
                       <td className="px-6 py-4 font-bold text-slate-900">{remission.remissionNumber}</td>
                       <td className="px-6 py-4 font-medium text-slate-700">
                         <div className="flex items-center gap-2">
-                          <User className="w-4 h-4 text-slate-400" />
-                          {remission.clientName}
+                          <User className="w-4 h-4 text-slate-400 shrink-0" />
+                          <ClientNameWithNumber name={remission.clientName} clientNumber={remission.clientNumber} />
                         </div>
                       </td>
                       <td className="px-6 py-4 text-slate-600 text-sm">

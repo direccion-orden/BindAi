@@ -11,6 +11,7 @@ import { db } from "@/lib/firebase/client";
 
 // Re-use utility for sequence
 import { getNextSequence } from "@/lib/firebase/counters";
+import { formatClientNumber } from "@/lib/utils/clientNumber";
 import { distributeDiscountAndTax } from "@/lib/utils/discountEngine";
 import { calculateDueDate, validateClientCreditLimit } from "@/lib/utils/creditUtils";
 
@@ -253,6 +254,7 @@ export function ProcessOrderModal({
       orderNumber: order.orderNumber,
       clientId: order.clientId || null,
       clientName: order.clientName,
+      ...(formatClientNumber(order) ? { clientNumber: formatClientNumber(order) } : {}),
       items: order.items,
       subtotal: round2(order.subtotal || 0),
       tax: round2(order.tax || 0),
@@ -453,6 +455,7 @@ export function ProcessOrderModal({
       orderNumber: order.orderNumber,
       clientId: selectedClientId || order.clientId || null,
       clientName: razonSocial || order.clientName,
+      ...((() => { const n = formatClientNumber(clients.find(cl => cl.id === (selectedClientId || order.clientId))) || formatClientNumber(order); return n ? { clientNumber: n } : {}; })()),
       items: order.items,
       subtotal: round2(order.subtotal || 0),
       tax: round2(order.tax || 0),
@@ -520,6 +523,7 @@ export function ProcessOrderModal({
         orderNumber: order.orderNumber,
         clientId: selectedClientId || order.clientId || null,
         clientName: razonSocial || order.clientName,
+        ...((() => { const n = formatClientNumber(clients.find(cl => cl.id === (selectedClientId || order.clientId))) || formatClientNumber(order); return n ? { clientNumber: n } : {}; })()),
         items: order.items,
         subtotal: round2(order.subtotal || 0),
         tax: round2(order.tax || 0),

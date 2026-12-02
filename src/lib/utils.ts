@@ -37,7 +37,7 @@ export function matchesClientFilter(c: any, search: string): boolean {
   const name = normalizeStr(getClientDisplayName(c));
   const rfc = normalizeStr(c.rfc || c.RFC || c.taxId || "");
   const email = normalizeStr(c.email || c.Email || "");
-  const code = normalizeStr((c.code || c.Number || "").toString());
+  const code = normalizeStr((c.number || c.clientNumber || c.code || c.Number || "").toString());
   const phone = normalizeStr(c.phone || c.Phone || "");
 
   return (

@@ -2,6 +2,7 @@ import React, { useState, useEffect } from 'react';
 import { doc, getDoc } from "firebase/firestore";
 import { db } from "@/lib/firebase/client";
 import { useAuth } from "@/context/AuthContext";
+import { formatClientNumber } from "@/lib/utils/clientNumber";
 
 interface ThermalTicketProps {
   saleId: string;
@@ -121,6 +122,7 @@ export function ThermalTicket({ saleId, saleData }: ThermalTicketProps) {
   };
 
   const clientName = saleData.clientName || saleData.client?.name || "Público en General";
+  const clientNumber = formatClientNumber(saleData.clientNumber) ?? formatClientNumber(saleData.client);
   
   // Manejar Timestamp de Firestore, Date string, o FieldValue (serverTimestamp)
   let dateObj = new Date();
@@ -227,7 +229,7 @@ export function ThermalTicket({ saleId, saleData }: ThermalTicketProps) {
         <div className="border-t border-black mt-2 pt-2 text-[10px] text-left space-y-0.5">
           {config.showDate && <p>Fecha: {dateStr}</p>}
           <p>Ticket: #{folioText}</p>
-          <p>Cliente: {clientName}</p>
+          <p>Cliente: {clientNumber ? `${clientNumber} - ` : ""}{clientName}</p>
         </div>
       </div>
 

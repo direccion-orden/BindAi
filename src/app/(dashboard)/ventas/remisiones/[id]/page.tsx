@@ -13,11 +13,14 @@ import { PaymentModal } from "@/components/payments/PaymentModal";
 import { ThermalTicket } from "@/components/pos/ThermalTicket";
 import { FolderOpen } from "lucide-react";
 import { DocumentPaymentsTab } from "@/components/payments/DocumentPaymentsTab";
+import { formatClientNumber } from "@/lib/utils/clientNumber";
+import { ClientNameWithNumber } from "@/components/ventas/ClientNameWithNumber";
 
 export default function RemisionDetallePage({ params: paramsPromise }: { params: Promise<{ id: string }> }) {
   const params = use(paramsPromise);
   const { companyId } = useAuth();
   const router = useRouter();
+  const [resolvedClientNumber, setResolvedClientNumber] = useState<string | null>(null);
   
   const [remission, setRemission] = useState<any>(null);
   const [loading, setLoading] = useState(true);
@@ -34,7 +37,19 @@ export default function RemisionDetallePage({ params: paramsPromise }: { params:
         const docRef = doc(db, "companies", companyId, "remisiones", params.id);
         const snap = await getDoc(docRef);
         if (snap.exists()) {
-          setRemission({ id: snap.id, ...snap.data() });
+          const data = snap.data();
+          setRemission({ id: snap.id, ...data });
+          const localNum = formatClientNumber(data);
+          setResolvedClientNumber(localNum);
+          if (!localNum && data.clientId && data.clientId !== "public") {
+            getDoc(doc(db, "companies", companyId, "clients", data.clientId))
+              .then((cSnap) => {
+                if (cSnap.exists()) {
+                  setResolvedClientNumber(formatClientNumber(cSnap.data()));
+                }
+              })
+              .catch(() => {});
+          }
         }
       } catch (e) {
         console.error(e);
@@ -228,13 +243,15 @@ export default function RemisionDetallePage({ params: paramsPromise }: { params:
             <div className="flex items-center gap-3">
               <h1 className="text-2xl font-bold tracking-tight">Remisión {remission.remissionNumber}</h1>
             </div>
-            <p className="text-muted-foreground text-sm mt-1">
-              Cliente: {remission.clientName} | Ref. Pedido: {remission.orderId ? (
+            <div className="text-muted-foreground text-sm mt-1 flex flex-wrap items-center gap-1.5">
+              <span>Cliente:</span>
+              <ClientNameWithNumber name={remission.clientName} clientNumber={resolvedClientNumber || remission.clientNumber} className="inline-flex items-center gap-1.5 font-medium text-slate-800" />
+              <span>| Ref. Pedido:</span> {remission.orderId ? (
                 <Link href={`/ventas/pedidos/${remission.orderId}`} target="_blank" className="text-indigo-600 hover:underline">{remission.orderNumber}</Link>
               ) : (
                 <span className="text-slate-500 font-medium">{remission.orderNumber || 'Venta de Mostrador'}</span>
               )}
-            </p>
+            </div>
           </div>
         </div>
 
@@ -538,7 +555,7 @@ export default function RemisionDetallePage({ params: paramsPromise }: { params:
         <ThermalTicket 
           saleId={remission.posSaleId || remission.id} 
           saleData={{
-            client: { name: remission.clientName },
+            client: { name: remission.clientName, number: resolvedClientNumber || remission.clientNumber || undefined },
             createdAt: remission.createdAt,
             folio: remission.orderNumber?.replace("POS-", "") || remission.remissionNumber,
             items: remission.items?.map((item: any) => ({

@@ -9,6 +9,8 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import Link from "next/link";
 import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogTrigger } from "@/components/ui/dialog";
+import { formatClientNumber } from "@/lib/utils/clientNumber";
+import { ClientNameWithNumber } from "@/components/ventas/ClientNameWithNumber";
 
 interface Project {
   id: string;
@@ -70,6 +72,7 @@ export default function ProyectosPage() {
         description: newDesc,
         clientId: newClientId,
         clientName: client?.name || "Desconocido",
+        ...(formatClientNumber(client) ? { clientNumber: formatClientNumber(client) } : {}),
         startDate: newStartDate,
         endDate: newEndDate,
         accumulatedSales: 0,
@@ -172,8 +175,13 @@ export default function ProyectosPage() {
               
               <div className="space-y-3 mb-6">
                 <div className="flex items-center gap-2 text-sm text-slate-700">
-                  <User className="w-4 h-4 text-slate-400" />
-                  <span className="font-medium truncate">{project.clientName}</span>
+                  <User className="w-4 h-4 text-slate-400 shrink-0" />
+                  <ClientNameWithNumber
+                    name={project.clientName}
+                    clientNumber={(project as any).clientNumber}
+                    client={clients.find(cl => cl.id === project.clientId)}
+                    nameClassName="font-medium truncate"
+                  />
                 </div>
                 <div className="flex items-center gap-2 text-sm text-slate-700">
                   <Calendar className="w-4 h-4 text-slate-400" />

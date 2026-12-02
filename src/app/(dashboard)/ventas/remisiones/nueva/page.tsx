@@ -12,6 +12,7 @@ import Link from "next/link";
 import { ShopifyProduct } from "@/types/product";
 import { Client } from "@/app/(dashboard)/clientes/page";
 import { getNextSequence } from "@/lib/firebase/counters";
+import { formatClientNumber } from "@/lib/utils/clientNumber";
 import { calculateOrderTotals, EngineItem, EngineDiscount } from "@/lib/utils/discountEngine";
 import { DocumentPaymentsTab } from "@/components/payments/DocumentPaymentsTab";
 import { QuickClientModal } from "@/components/pos/QuickClientModal";
@@ -313,6 +314,7 @@ function NuevaRemisionContent() {
     try {
       const finalClientId = clientId;
       const finalClientName = client ? (client.LegalName || client.CommercialName || client.name || "Desconocido") : "Desconocido";
+      const finalClientNumber = formatClientNumber(client);
       
       let finalProjectId = projectId;
       let finalProjectName = projectId ? (projects.find(p => p.id === projectId)?.name || null) : null;
@@ -363,6 +365,7 @@ function NuevaRemisionContent() {
         orderNumber: null,
         clientId: finalClientId,
         clientName: finalClientName,
+        ...(finalClientNumber ? { clientNumber: finalClientNumber } : {}),
         items: items.map(i => ({
           ...i,
           unitPrice: Number(i.unitPrice) || 0

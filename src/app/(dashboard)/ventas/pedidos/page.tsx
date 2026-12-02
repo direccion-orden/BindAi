@@ -10,12 +10,16 @@ import { getNextSequence } from "@/lib/firebase/counters";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import Link from "next/link";
+import { formatClientWithNumber } from "@/lib/utils/clientNumber";
+import { ClientNameWithNumber } from "@/components/ventas/ClientNameWithNumber";
 
 interface Order {
   id: string;
   orderNumber: string;
   quoteNumber: string;
+  clientId?: string;
   clientName: string;
+  clientNumber?: string | number;
   subtotal: number;
   tax: number;
   totalAmount: number;
@@ -186,7 +190,8 @@ export default function PedidosPage() {
       const term = searchTerm.toLowerCase();
       const matchesFolio = order.orderNumber ? String(order.orderNumber).toLowerCase().includes(term) : false;
       const matchesClient = order.clientName ? String(order.clientName).toLowerCase().includes(term) : false;
-      if (!matchesFolio && !matchesClient) return false;
+      const matchesClientNum = order.clientNumber ? String(order.clientNumber).toLowerCase().includes(term) : false;
+      if (!matchesFolio && !matchesClient && !matchesClientNum) return false;
     }
     // 2. Status filter
     if (statusFilter !== "all" && order.status !== statusFilter) {
@@ -435,7 +440,7 @@ export default function PedidosPage() {
         let cx = margin + 2;
 
         const folio = String(order.orderNumber || "");
-        const cliente = String(order.clientName || "");
+        const cliente = formatClientWithNumber(order.clientName, order.clientNumber);
         const sucursal = String((order as any).locationName || locations.find(l => l.id === (order as any).locationId)?.name || "N/A");
         const fecha = new Date(order.createdAt).toLocaleDateString('es-MX', { day: '2-digit', month: '2-digit', year: 'numeric' });
         const total = `$${(order.totalAmount || 0).toLocaleString('es-MX', { minimumFractionDigits: 2 })}`;
@@ -588,8 +593,8 @@ export default function PedidosPage() {
       <td className="px-6 py-4 font-bold text-slate-900">{order.orderNumber}</td>
       <td className="px-6 py-4 font-medium text-slate-700">
         <div className="flex items-center gap-2">
-          <User className="w-4 h-4 text-slate-400" />
-          {order.clientName}
+          <User className="w-4 h-4 text-slate-400 shrink-0" />
+          <ClientNameWithNumber name={order.clientName} clientNumber={order.clientNumber} />
         </div>
       </td>
       <td className="px-6 py-4 text-slate-600 text-sm">

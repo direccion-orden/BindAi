@@ -13,6 +13,7 @@ import { ShopifyProduct } from "@/types/product";
 import { Client } from "@/app/(dashboard)/clientes/page";
 import { generateQuoteImage } from "@/actions/generate-image";
 import { getNextSequence } from "@/lib/firebase/counters";
+import { formatClientNumber } from "@/lib/utils/clientNumber";
 import { getLocalDateString } from "@/lib/utils";
 import { calculateOrderTotals, EngineItem, EngineDiscount } from "@/lib/utils/discountEngine";
 import { QuickClientModal } from "@/components/pos/QuickClientModal";
@@ -243,7 +244,9 @@ export default function NuevaCotizacionPage() {
     setSaving(true);
     try {
       const finalClientId = clientId;
-      const finalClientName = clients.find(c => c.id === clientId)?.name || clientSearch || "Cliente desconocido";
+      const matchedClient = clients.find(c => c.id === clientId);
+      const finalClientName = matchedClient?.name || clientSearch || "Cliente desconocido";
+      const finalClientNumber = formatClientNumber(matchedClient);
       let finalProjectId = projectId;
       let finalProjectName = projectId ? (projects.find(p => p.id === projectId)?.name || null) : null;
 
@@ -290,6 +293,7 @@ export default function NuevaCotizacionPage() {
         quoteNumber,
         clientId: finalClientId,
         clientName: finalClientName,
+        ...(finalClientNumber ? { clientNumber: finalClientNumber } : {}),
         validUntil,
         notes,
         imagePrompt,

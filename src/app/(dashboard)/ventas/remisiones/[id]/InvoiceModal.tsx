@@ -11,6 +11,7 @@ import { db } from "@/lib/firebase/client";
 import { useAuth } from "@/context/AuthContext";
 import { distributeDiscountAndTax } from "@/lib/utils/discountEngine";
 import { getNextSequence } from "@/lib/firebase/counters";
+import { formatClientNumber } from "@/lib/utils/clientNumber";
 
 export function InvoiceModal({ 
   isOpen, 
@@ -290,6 +291,7 @@ export function InvoiceModal({
           facturamaUuid: invoiceUuid,
           clientName: razonSocial.toUpperCase(),
           clientId: selectedClientId || remission.clientId || "public",
+          ...((() => { const n = formatClientNumber(clients.find(cl => cl.id === (selectedClientId || remission.clientId))) || formatClientNumber(remission); return n ? { clientNumber: n } : {}; })()),
           items: remission.items || [],
           totalAmount: remission.totalAmount || 0,
           subtotal: remission.subtotal || 0,

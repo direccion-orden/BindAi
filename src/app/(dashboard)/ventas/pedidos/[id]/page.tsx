@@ -15,6 +15,8 @@ import { getNextSequence } from "@/lib/firebase/counters";
 import { calculateOrderTotals, EngineDiscount, EngineItem } from "@/lib/utils/discountEngine";
 import { FolderOpen } from "lucide-react";
 import { DocumentPaymentsTab } from "@/components/payments/DocumentPaymentsTab";
+import { formatClientNumber, formatClientWithNumber } from "@/lib/utils/clientNumber";
+import { ClientNameWithNumber } from "@/components/ventas/ClientNameWithNumber";
 
 export default function PedidoDetallePage({ params: paramsPromise }: { params: Promise<{ id: string }> }) {
   const params = React.use(paramsPromise);
@@ -45,6 +47,7 @@ export default function PedidoDetallePage({ params: paramsPromise }: { params: P
   const [clientSearch, setClientSearch] = useState("");
   const [isClientDropdownOpen, setIsClientDropdownOpen] = useState(false);
   const [relatedDocs, setRelatedDocs] = useState<any[]>([]);
+  const [resolvedClientNumber, setResolvedClientNumber] = useState<string | null>(null);
 
   useEffect(() => {
     if (!companyId || !params.id) return;
@@ -53,6 +56,17 @@ export default function PedidoDetallePage({ params: paramsPromise }: { params: P
       if (d.exists()) {
         const data = d.data();
         setOrder({ id: d.id, ...data });
+        const localNum = formatClientNumber(data);
+        setResolvedClientNumber(localNum);
+        if (!localNum && data.clientId && data.clientId !== "public") {
+          getDoc(doc(db, "companies", companyId, "clients", data.clientId))
+            .then((cSnap) => {
+              if (cSnap.exists()) {
+                setResolvedClientNumber(formatClientNumber(cSnap.data()));
+              }
+            })
+            .catch(() => {});
+        }
         if (data.createdAt) {
           setOrderDate(data.createdAt.split('T')[0]);
         }
@@ -116,7 +130,8 @@ export default function PedidoDetallePage({ params: paramsPromise }: { params: P
           return {
             id: d.id,
             name: data.LegalName || data.CommercialName || data.ClientName || data.legalName || data.name || data.razonSocial || "Cliente sin nombre",
-            rfc: data.rfc || data.Rfc || ""
+            rfc: data.rfc || data.Rfc || "",
+            number: formatClientNumber(data) || ""
           };
         }).sort((a, b) => a.name.localeCompare(b.name, "es")));
       });
@@ -399,7 +414,7 @@ export default function PedidoDetallePage({ params: paramsPromise }: { params: P
       };
 
       const folio = order.orderNumber || order.id || "pedido";
-      const cliente = order.clientName || "N/A";
+      const cliente = formatClientWithNumber(order.clientName, resolvedClientNumber || order.clientNumber);
       const fecha = order.createdAt ? new Date(order.createdAt).toLocaleDateString('es-MX', { day: '2-digit', month: '2-digit', year: 'numeric' }) : "N/A";
       const sucursal = order.locationName || locations.find(l => l.id === order.locationId)?.name || "N/A";
 
@@ -709,14 +724,18 @@ export default function PedidoDetallePage({ params: paramsPromise }: { params: P
                                 ...order,
                                 clientId: c.id,
                                 clientName: c.name,
+                                clientNumber: c.number || null,
                                 rfc: c.rfc || ""
                               });
+                              setResolvedClientNumber(c.number || null);
                               setClientSearch("");
                               setIsClientDropdownOpen(false);
                               setIsCreatingProject(false);
                             }}
                           >
-                            <p className="text-[11px] font-bold text-slate-800">{c.name}</p>
+                            <p className="text-[11px] font-bold text-slate-800">
+                              <ClientNameWithNumber name={c.name} clientNumber={c.number} />
+                            </p>
                             <p className="text-[9px] text-slate-500">{c.rfc}</p>
                           </div>
                         ))
@@ -726,7 +745,7 @@ export default function PedidoDetallePage({ params: paramsPromise }: { params: P
                 )}
               </div>
             ) : (
-              <p className="text-sm font-black text-slate-800 mt-1">{order.clientName || 'Sin Cliente'}</p>
+              <div className="text-sm font-black text-slate-800 mt-1"><ClientNameWithNumber name={order.clientName} clientNumber={resolvedClientNumber || order.clientNumber} fallbackName="Sin Cliente" /></div>
             )}
           </div>
 

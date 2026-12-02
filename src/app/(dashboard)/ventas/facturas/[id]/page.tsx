@@ -12,12 +12,15 @@ import { useRouter } from "next/navigation";
 import { PaymentModal } from "@/components/payments/PaymentModal";
 import { DocumentPaymentsTab } from "@/components/payments/DocumentPaymentsTab";
 import { FolderOpen } from "lucide-react";
+import { formatClientNumber } from "@/lib/utils/clientNumber";
+import { ClientNameWithNumber } from "@/components/ventas/ClientNameWithNumber";
 
 export default function FacturaDetallePage({ params: paramsPromise }: { params: Promise<{ id: string }> }) {
   const params = use(paramsPromise);
   const { companyId } = useAuth();
   
   const [factura, setFactura] = useState<any>(null);
+  const [resolvedClientNumber, setResolvedClientNumber] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
   const [timbrando, setTimbrando] = useState(false);
   const [companyZipCode, setCompanyZipCode] = useState("00000");
@@ -40,7 +43,19 @@ export default function FacturaDetallePage({ params: paramsPromise }: { params: 
         const docRef = doc(db, "companies", companyId, "facturas", params.id);
         const snap = await getDoc(docRef);
         if (snap.exists()) {
-          setFactura({ id: snap.id, ...snap.data() });
+          const data = snap.data();
+          setFactura({ id: snap.id, ...data });
+          const localNum = formatClientNumber(data);
+          setResolvedClientNumber(localNum);
+          if (!localNum && data.clientId && data.clientId !== "public") {
+            getDoc(doc(db, "companies", companyId, "clients", data.clientId))
+              .then((cSnap) => {
+                if (cSnap.exists()) {
+                  setResolvedClientNumber(formatClientNumber(cSnap.data()));
+                }
+              })
+              .catch(() => {});
+          }
         }
         const companyRef = doc(db, "companies", companyId);
         const companySnap = await getDoc(companyRef);
@@ -344,9 +359,11 @@ export default function FacturaDetallePage({ params: paramsPromise }: { params: 
                 </div>
               )}
             </div>
-            <p className="text-muted-foreground text-sm mt-1">
-              Cliente: {factura.clientName} | Pedido Origen: <Link href={`/ventas/pedidos/${factura.orderId}`} target="_blank" className="text-indigo-600 hover:underline">{factura.orderNumber}</Link>
-            </p>
+            <div className="text-muted-foreground text-sm mt-1 flex flex-wrap items-center gap-1.5">
+              <span>Cliente:</span>
+              <ClientNameWithNumber name={factura.clientName} clientNumber={resolvedClientNumber || factura.clientNumber} className="inline-flex items-center gap-1.5 font-medium text-slate-800" />
+              <span>| Pedido Origen:</span> <Link href={`/ventas/pedidos/${factura.orderId}`} target="_blank" className="text-indigo-600 hover:underline">{factura.orderNumber}</Link>
+            </div>
           </div>
         </div>
 

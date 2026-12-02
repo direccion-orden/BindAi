@@ -8,6 +8,7 @@ import { Loader2, Printer, ArrowLeft } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Logo } from "@/components/icons/logo";
 import { useRouter } from "next/navigation";
+import { formatClientNumber } from "@/lib/utils/clientNumber";
 
 export default function FacturaPDFPage({ params }: { params: Promise<{ id: string }> }) {
   const unwrappedParams = use(params);
@@ -16,6 +17,7 @@ export default function FacturaPDFPage({ params }: { params: Promise<{ id: strin
   const [factura, setFactura] = useState<any>(null);
   const [ticketConfig, setTicketConfig] = useState<any>(null);
   const [companyName, setCompanyName] = useState<string>("");
+  const [clientNumber, setClientNumber] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
   const router = useRouter();
 
@@ -27,7 +29,18 @@ export default function FacturaPDFPage({ params }: { params: Promise<{ id: strin
         const docRef = doc(db, "companies", companyId, "facturas", id);
         const snap = await getDoc(docRef);
         if (snap.exists()) {
-          setFactura(snap.data());
+          const data = snap.data();
+          setFactura(data);
+          let resolvedNum = formatClientNumber(data);
+          if (!resolvedNum && data.clientId && data.clientId !== "public") {
+            try {
+              const clientSnap = await getDoc(doc(db, "companies", companyId, "clients", data.clientId));
+              if (clientSnap.exists()) {
+                resolvedNum = formatClientNumber(clientSnap.data());
+              }
+            } catch {}
+          }
+          setClientNumber(resolvedNum);
         }
 
         // Fetch company profile
@@ -153,7 +166,14 @@ export default function FacturaPDFPage({ params }: { params: Promise<{ id: strin
             <div className="flex flex-col sm:flex-row justify-between items-start mb-8 border-b-2 border-primary/10 pb-4 gap-4">
               <div className="flex-1">
                 <h2 className="text-[10px] font-black text-primary uppercase tracking-[0.25em] mb-1">Facturado a</h2>
-                <p className="text-xl sm:text-2xl font-bold text-foreground tracking-tight mb-2">{factura.clientName || 'Cliente'}</p>
+                <div className="flex flex-wrap items-center gap-2.5 mb-2">
+                  {clientNumber && (
+                    <span className="inline-flex items-center px-2 py-0.5 rounded bg-slate-100 text-slate-700 border border-slate-200 font-mono text-xs font-bold tracking-wider">
+                      {clientNumber}
+                    </span>
+                  )}
+                  <p className="text-xl sm:text-2xl font-bold text-foreground tracking-tight">{factura.clientName || 'Cliente'}</p>
+                </div>
                 <div className="text-xs text-muted-foreground space-y-0.5 font-medium">
                   <p><span className="font-bold text-foreground">RFC:</span> {factura.cfdiPayload?.Receiver?.Rfc || 'Por definir'}</p>
                   <p><span className="font-bold text-foreground">C.P.:</span> {factura.cfdiPayload?.Receiver?.TaxZipCode || 'Por definir'}</p>

@@ -12,6 +12,7 @@ import Link from "next/link";
 import { ShopifyProduct } from "@/types/product";
 import { Client } from "@/app/(dashboard)/clientes/page";
 import { getNextSequence } from "@/lib/firebase/counters";
+import { formatClientNumber } from "@/lib/utils/clientNumber";
 import { calculateOrderTotals, EngineItem, EngineDiscount } from "@/lib/utils/discountEngine";
 import { DocumentPaymentsTab } from "@/components/payments/DocumentPaymentsTab";
 import { QuickClientModal } from "@/components/pos/QuickClientModal";
@@ -248,6 +249,7 @@ export default function NuevaFacturaPage() {
       const finalClientId = clientId;
       const client = clients.find(c => c.id === clientId);
       const finalClientName = client ? (client.LegalName || client.CommercialName || client.name || "Desconocido") : "Desconocido";
+      const finalClientNumber = formatClientNumber(client);
       const clientRefDoc = client;
       
       let finalProjectId = projectId;
@@ -350,6 +352,7 @@ export default function NuevaFacturaPage() {
         orderNumber: null,
         clientId: finalClientId,
         clientName: finalClientName,
+        ...(finalClientNumber ? { clientNumber: finalClientNumber } : {}),
         items: items.map(i => ({
           ...i,
           unitPrice: Number(i.unitPrice) || 0

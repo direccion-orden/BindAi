@@ -5,12 +5,14 @@ import { Input } from "@/components/ui/input";
 import { FolderOpen } from "lucide-react";
 import { FileText, Package, Trash2, Edit2, Save, Search, Loader2, XCircle, MessageSquare } from "lucide-react";
 import Link from "next/link";
-import { doc, updateDoc, collection, query, getDocs, where, setDoc } from "firebase/firestore";
+import { doc, getDoc, updateDoc, collection, query, getDocs, where, setDoc } from "firebase/firestore";
 import { db } from "@/lib/firebase/client";
 import { useAuth } from "@/context/AuthContext";
 import { generateQuoteImage } from "@/actions/generate-image";
 import { calculateOrderTotals, EngineDiscount, EngineItem } from "@/lib/utils/discountEngine";
 import { Percent } from "lucide-react";
+import { formatClientNumber } from "@/lib/utils/clientNumber";
+import { ClientNameWithNumber } from "@/components/ventas/ClientNameWithNumber";
 
 export function QuoteModal({ quote, onClose, stages }: { quote: any, onClose: () => void, stages: any[] }) {
   const { companyId } = useAuth();
@@ -25,13 +27,25 @@ export function QuoteModal({ quote, onClose, stages }: { quote: any, onClose: ()
   const [productSearch, setProductSearch] = useState("");
   const [availableDiscounts, setAvailableDiscounts] = useState<EngineDiscount[]>([]);
   const [locations, setLocations] = useState<any[]>([]);
+  const [resolvedClientNumber, setResolvedClientNumber] = useState<string | null>(null);
 
   useEffect(() => {
     if (quote) {
       setEditData({ ...quote });
       setIsEditing(false);
+      const localNum = formatClientNumber(quote);
+      setResolvedClientNumber(localNum);
+      if (!localNum && companyId && quote.clientId && quote.clientId !== "public") {
+        getDoc(doc(db, "companies", companyId, "clients", quote.clientId))
+          .then((snap) => {
+            if (snap.exists()) {
+              setResolvedClientNumber(formatClientNumber(snap.data()));
+            }
+          })
+          .catch(() => {});
+      }
     }
-  }, [quote]);
+  }, [quote, companyId]);
 
   useEffect(() => {
     if (isEditing && products.length === 0 && companyId) {
@@ -339,7 +353,7 @@ export function QuoteModal({ quote, onClose, stages }: { quote: any, onClose: ()
           <div className="grid grid-cols-3 gap-4 bg-slate-50 p-4 rounded-lg border">
             <div>
               <p className="text-xs font-semibold text-slate-500 uppercase">Cliente</p>
-              <p className="font-bold text-slate-900">{editData.clientName}</p>
+              <div className="font-bold text-slate-900 mt-0.5"><ClientNameWithNumber name={editData.clientName} clientNumber={resolvedClientNumber} /></div>
             </div>
             <div>
               <p className="text-xs font-semibold text-slate-500 uppercase">Sucursal</p>

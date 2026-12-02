@@ -8,6 +8,7 @@ import { Loader2, Printer, ArrowLeft } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Logo } from "@/components/icons/logo";
 import { useRouter } from "next/navigation";
+import { formatClientNumber } from "@/lib/utils/clientNumber";
 
 export default function RemisionPDFPage({ params }: { params: Promise<{ id: string }> }) {
   const unwrappedParams = use(params);
@@ -16,6 +17,7 @@ export default function RemisionPDFPage({ params }: { params: Promise<{ id: stri
   const [remission, setRemission] = useState<any>(null);
   const [ticketConfig, setTicketConfig] = useState<any>(null);
   const [companyName, setCompanyName] = useState<string>("");
+  const [clientNumber, setClientNumber] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
   const router = useRouter();
 
@@ -27,7 +29,18 @@ export default function RemisionPDFPage({ params }: { params: Promise<{ id: stri
         const docRef = doc(db, "companies", companyId, "remisiones", id);
         const snap = await getDoc(docRef);
         if (snap.exists()) {
-          setRemission(snap.data());
+          const data = snap.data();
+          setRemission(data);
+          let resolvedNum = formatClientNumber(data);
+          if (!resolvedNum && data.clientId && data.clientId !== "public") {
+            try {
+              const clientSnap = await getDoc(doc(db, "companies", companyId, "clients", data.clientId));
+              if (clientSnap.exists()) {
+                resolvedNum = formatClientNumber(clientSnap.data());
+              }
+            } catch {}
+          }
+          setClientNumber(resolvedNum);
         }
 
         // Fetch company profile
@@ -69,7 +82,8 @@ export default function RemisionPDFPage({ params }: { params: Promise<{ id: stri
   const handlePrint = () => {
     window.print();
   };
-  const formattedDate = remission.createdAt ? new Date(remission.createdAt).toLocaleDateString('es-MX') : "";
+
+  const formattedDate = remission.createdAt ? new Date(remission.createdAt).toLocaleDateString('es-MX') : "";
 
   const displaySubtotal = remission.subtotal !== undefined 
     ? remission.subtotal 
@@ -161,7 +175,14 @@ export default function RemisionPDFPage({ params }: { params: Promise<{ id: stri
             <div className="flex justify-between items-end mb-8 border-b-2 border-primary/10 pb-4">
               <div>
                 <h2 className="text-[10px] font-black text-primary uppercase tracking-[0.25em] mb-1">Cliente</h2>
-                <p className="text-xl sm:text-2xl font-bold text-foreground tracking-tight">{remission.clientName || 'Cliente'}</p>
+                <div className="flex flex-wrap items-center gap-2.5">
+                  {clientNumber && (
+                    <span className="inline-flex items-center px-2 py-0.5 rounded bg-slate-100 text-slate-700 border border-slate-200 font-mono text-xs font-bold tracking-wider">
+                      {clientNumber}
+                    </span>
+                  )}
+                  <p className="text-xl sm:text-2xl font-bold text-foreground tracking-tight">{remission.clientName || 'Cliente'}</p>
+                </div>
               </div>
               <div className="text-right flex flex-col items-end gap-1 text-[10px] text-muted-foreground font-bold uppercase tracking-widest">
                 <p>EMITIDO: {formattedDate}</p>

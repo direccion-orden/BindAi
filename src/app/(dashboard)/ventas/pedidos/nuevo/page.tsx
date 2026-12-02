@@ -12,6 +12,7 @@ import Link from "next/link";
 import { ShopifyProduct } from "@/types/product";
 import { Client } from "@/app/(dashboard)/clientes/page";
 import { getNextSequence } from "@/lib/firebase/counters";
+import { formatClientNumber } from "@/lib/utils/clientNumber";
 import { calculateOrderTotals, EngineItem, EngineDiscount } from "@/lib/utils/discountEngine";
 import { Percent, FileText } from "lucide-react";
 import { DocumentPaymentsTab } from "@/components/payments/DocumentPaymentsTab";
@@ -287,6 +288,7 @@ export default function NuevoPedidoPage() {
     try {
       const client = clients.find(c => c.id === clientId);
       const finalClientName = client ? (client.LegalName || client.CommercialName || client.name || "Desconocido") : "Desconocido";
+      const finalClientNumber = formatClientNumber(client);
 
       let finalProjectId = projectId;
       let finalProjectName = projectId ? projects.find(p => p.id === projectId)?.name : null;
@@ -324,6 +326,7 @@ export default function NuevoPedidoPage() {
         quoteNumber: null, // Direct order
         clientId: clientId,
         clientName: finalClientName,
+        ...(finalClientNumber ? { clientNumber: finalClientNumber } : {}),
         items: items.map(item => ({
           ...item,
           quantity: Number(item.quantity) || 1,

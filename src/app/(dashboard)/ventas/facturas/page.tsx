@@ -8,6 +8,7 @@ import { Loader2, Receipt, FileText, Plus, Search, ArrowUpDown, ArrowUp, ArrowDo
 import Link from "next/link";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
+import { ClientNameWithNumber } from "@/components/ventas/ClientNameWithNumber";
 
 export default function FacturasPage() {
   const { companyId } = useAuth();
@@ -94,7 +95,8 @@ export default function FacturasPage() {
       const term = searchTerm.toLowerCase();
       const matchesFolio = inv.invoiceNumber ? String(inv.invoiceNumber).toLowerCase().includes(term) : false;
       const matchesClient = inv.clientName ? String(inv.clientName).toLowerCase().includes(term) : false;
-      if (!matchesFolio && !matchesClient) return false;
+      const matchesClientNum = inv.clientNumber ? String(inv.clientNumber).toLowerCase().includes(term) : false;
+      if (!matchesFolio && !matchesClient && !matchesClientNum) return false;
     }
     // 2. Status filter
     if (statusFilter !== "all" && inv.status !== statusFilter) {
@@ -371,7 +373,7 @@ export default function FacturasPage() {
                   <tr key={inv.id} className="hover:bg-slate-50">
                     <td className="px-6 py-4 font-bold text-indigo-700">FAC-{inv.invoiceNumber}</td>
                     <td className="px-6 py-4 text-slate-600">{new Date(inv.createdAt).toLocaleDateString()}</td>
-                    <td className="px-6 py-4 font-medium text-slate-900">{inv.clientName}</td>
+                    <td className="px-6 py-4 font-medium text-slate-900"><ClientNameWithNumber name={inv.clientName} clientNumber={inv.clientNumber} /></td>
                     <td className="px-6 py-4 text-slate-600 text-sm">
                       {(inv as any).locationName || "N/A"}
                     </td>

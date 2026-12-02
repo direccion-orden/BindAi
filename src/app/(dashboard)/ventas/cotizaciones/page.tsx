@@ -11,6 +11,8 @@ import { Input } from "@/components/ui/input";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { getNextSequence } from "@/lib/firebase/counters";
+import { formatClientNumber } from "@/lib/utils/clientNumber";
+import { ClientNameWithNumber } from "@/components/ventas/ClientNameWithNumber";
 
 interface QuoteItem {
   productId: string;
@@ -25,6 +27,7 @@ interface Quote {
   id: string;
   quoteNumber: string;
   clientName: string;
+  clientNumber?: string | number;
   totalAmount: number;
   status: string; // 'Nueva', 'Enviada', 'En Negociación', 'Ganada', 'Perdida'
   createdAt: string;
@@ -172,7 +175,8 @@ export default function CotizacionesCRMPage() {
       const term = searchTerm.toLowerCase();
       const matchesFolio = quote.quoteNumber ? String(quote.quoteNumber).toLowerCase().includes(term) : false;
       const matchesClient = quote.clientName ? String(quote.clientName).toLowerCase().includes(term) : false;
-      if (!matchesFolio && !matchesClient) return false;
+      const matchesClientNum = quote.clientNumber ? String(quote.clientNumber).toLowerCase().includes(term) : false;
+      if (!matchesFolio && !matchesClient && !matchesClientNum) return false;
     }
     // 2. Status filter
     if (statusFilter !== "all" && quote.status !== statusFilter) {
@@ -272,6 +276,7 @@ export default function CotizacionesCRMPage() {
             quoteNumber: quote.quoteNumber,
             clientId: quote.clientId || null,
             clientName: quote.clientName,
+            ...(formatClientNumber(quote) ? { clientNumber: formatClientNumber(quote) } : {}),
             items: quote.items || [],
             subtotal: quote.subtotal || 0,
             totalDiscount: quote.totalDiscount || 0,
@@ -364,9 +369,9 @@ export default function CotizacionesCRMPage() {
       
       <div className="flex items-start gap-2 mb-3 mt-3">
         <User className="w-4 h-4 text-slate-400 mt-0.5 shrink-0" />
-        <p className="font-bold text-sm leading-snug text-slate-900">
-          {quote.clientName}
-        </p>
+        <div className="font-bold text-sm leading-snug text-slate-900">
+          <ClientNameWithNumber name={quote.clientName} clientNumber={quote.clientNumber} />
+        </div>
       </div>
 
       <div className="flex justify-between items-end border-t pt-2 mt-2">
@@ -654,8 +659,8 @@ export default function CotizacionesCRMPage() {
                         </td>
                         <td className="px-6 py-4 font-medium text-slate-900">
                           <div className="flex items-center gap-2">
-                            <User className="w-4 h-4 text-slate-400" />
-                            {quote.clientName}
+                            <User className="w-4 h-4 text-slate-400 shrink-0" />
+                            <ClientNameWithNumber name={quote.clientName} clientNumber={quote.clientNumber} />
                           </div>
                         </td>
                         <td className="px-6 py-4 text-slate-600">

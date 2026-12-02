@@ -14,6 +14,8 @@ import { useAuth } from "@/context/AuthContext";
 import { generateQuoteImage } from "@/actions/generate-image";
 import { calculateOrderTotals, EngineDiscount, EngineItem } from "@/lib/utils/discountEngine";
 import { getNextSequence } from "@/lib/firebase/counters";
+import { formatClientNumber } from "@/lib/utils/clientNumber";
+import { ClientNameWithNumber } from "@/components/ventas/ClientNameWithNumber";
 
 
 const CRM_STAGES = [
@@ -64,6 +66,7 @@ export default function QuoteDetailPage({ params: paramsPromise }: { params: Pro
   const [paymentFile, setPaymentFile] = useState<File | null>(null);
   const [bankAccounts, setBankAccounts] = useState<any[]>([]);
   const [vatAccounts, setVatAccounts] = useState<any[]>([]);
+  const [resolvedClientNumber, setResolvedClientNumber] = useState<string | null>(null);
 
   useEffect(() => {
     if (conversionType && quote) {
@@ -91,9 +94,20 @@ export default function QuoteDetailPage({ params: paramsPromise }: { params: Pro
       try {
         const docSnap = await getDoc(doc(db, "companies", companyId, "quotes", params.id));
         if (docSnap.exists()) {
-          const data = { id: docSnap.id, ...docSnap.data() };
+          const data: any = { id: docSnap.id, ...docSnap.data() };
           setQuote(data);
           setEditData(data);
+          const localNum = formatClientNumber(data);
+          setResolvedClientNumber(localNum);
+          if (!localNum && data.clientId && data.clientId !== "public") {
+            getDoc(doc(db, "companies", companyId, "clients", data.clientId))
+              .then((cSnap) => {
+                if (cSnap.exists()) {
+                  setResolvedClientNumber(formatClientNumber(cSnap.data()));
+                }
+              })
+              .catch(() => {});
+          }
         }
       } catch (e) {
         console.error(e);
@@ -429,6 +443,9 @@ export default function QuoteDetailPage({ params: paramsPromise }: { params: Pro
         quoteNumber: quote.quoteNumber,
         clientId: quote.clientId || null,
         clientName: quote.clientName,
+        ...(resolvedClientNumber ? { clientNumber: resolvedClientNumber } : {}),
+        ...(resolvedClientNumber ? { clientNumber: resolvedClientNumber } : {}),
+        ...(resolvedClientNumber ? { clientNumber: resolvedClientNumber } : {}),
         items: quote.items || [],
         subtotal: quote.subtotal || 0,
         totalDiscount: quote.totalDiscount || 0,
@@ -1125,9 +1142,13 @@ export default function QuoteDetailPage({ params: paramsPromise }: { params: Pro
           <div>
             <p className="text-xs font-semibold text-slate-500 uppercase h-5 flex items-center">Cliente</p>
             {isEditing ? (
-              <div className="mt-1 flex h-8 items-center text-xs font-bold text-slate-900">{editData.clientName}</div>
+              <div className="mt-1 flex min-h-8 items-center text-xs font-bold text-slate-900">
+                <ClientNameWithNumber name={editData.clientName} clientNumber={resolvedClientNumber} />
+              </div>
             ) : (
-              <p className="font-bold text-slate-900 mt-1">{editData.clientName}</p>
+              <div className="font-bold text-slate-900 mt-1">
+                <ClientNameWithNumber name={editData.clientName} clientNumber={resolvedClientNumber} />
+              </div>
             )}
           </div>
           <div>

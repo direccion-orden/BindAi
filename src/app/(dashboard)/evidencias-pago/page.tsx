@@ -4,6 +4,7 @@ import React, { useState, useEffect, useMemo, Suspense } from "react";
 import { useSearchParams } from "next/navigation";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
+import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogDescription, DialogFooter } from "@/components/ui/dialog";
 import {
   Camera,
   Plus,
@@ -42,6 +43,7 @@ function EvidenciasPagoContent() {
   const { user, companyId } = useAuth();
   const canConfirmTreasury = canConfirmPaymentEvidence(user?.email);
   const [confirmingId, setConfirmingId] = useState<string | null>(null);
+  const [evidenceToConfirm, setEvidenceToConfirm] = useState<any | null>(null);
 
   const [evidences, setEvidences] = useState<any[]>([]);
   const [loading, setLoading] = useState(true);
@@ -228,8 +230,8 @@ function EvidenciasPagoContent() {
     return { total, unconfirmed, confirmedAvailable, linked };
   }, [evidences]);
 
-  // Confirmar o desconfirmar recepción de dinero (Solo Tesorería: dirección/administración)
-  const handleToggleConfirm = async (ev: any) => {
+  // Abrir diálogo de validación para confirmar o revertir recepción de dinero (Solo Tesorería)
+  const handleToggleConfirm = (ev: any) => {
     if (!companyId || !canConfirmTreasury) return;
     const isCurrentlyConfirmed = Boolean(ev.confirmed);
     const isLinked = ev.status === "linked";
@@ -239,11 +241,14 @@ function EvidenciasPagoContent() {
       return;
     }
 
-    if (isCurrentlyConfirmed) {
-      if (!confirm(`¿Deseas quitar la confirmación de tesorería del comprobante de ${ev.clientName}?`)) {
-        return;
-      }
-    }
+    setEvidenceToConfirm(ev);
+  };
+
+  // Ejecutar guardado en Firestore tras confirmar en el cuadro de diálogo
+  const executeToggleConfirm = async () => {
+    if (!companyId || !canConfirmTreasury || !evidenceToConfirm) return;
+    const ev = evidenceToConfirm;
+    const isCurrentlyConfirmed = Boolean(ev.confirmed);
 
     setConfirmingId(ev.id);
     try {
@@ -254,6 +259,7 @@ function EvidenciasPagoContent() {
         confirmedBy: nextConfirmed ? (user?.email || "Tesorería") : null,
         updatedAt: serverTimestamp(),
       });
+      setEvidenceToConfirm(null);
     } catch (err) {
       console.error("Error al actualizar confirmación:", err);
       alert("Ocurrió un error al actualizar la confirmación de tesorería.");
@@ -590,9 +596,45 @@ function EvidenciasPagoContent() {
                         {ev.amount ? formatMoney(ev.amount) : <span className="text-slate-400 font-normal">-</span>}
                       </td>
 
-                      {/* Estatus Tesorería (solo visual) */}
+                      {/* Confirmación Tesorería */}
                       <td className="py-3 px-3 text-center whitespace-nowrap">
-                        {isConfirmed ? (
+                        {canConfirmTreasury ? (
+                          <button
+                            type="button"
+                            onClick={() => handleToggleConfirm(ev)}
+                            disabled={isToggling || (isConfirmed && isLinked)}
+                            className={`inline-flex flex-col items-center justify-center px-2.5 py-1 rounded-xl text-[11px] font-bold border transition ${
+                              isConfirmed
+                                ? isLinked
+                                  ? "bg-emerald-50 text-emerald-700 border-emerald-200 cursor-default"
+                                  : "bg-emerald-50 hover:bg-emerald-100 text-emerald-700 border-emerald-200 cursor-pointer"
+                                : "bg-amber-50 hover:bg-emerald-50 text-amber-800 hover:text-emerald-700 border-amber-300 hover:border-emerald-300 cursor-pointer shadow-xs"
+                            } ${isToggling ? "opacity-60 cursor-wait" : ""}`}
+                            title={
+                              isConfirmed
+                                ? `Confirmada por ${ev.confirmedBy || "Tesorería"}${
+                                    ev.confirmedAt ? ` el ${new Date(ev.confirmedAt).toLocaleString()}` : ""
+                                  }${!isLinked ? " (clic para revertir)" : ""}`
+                                : "Clic para marcar como Confirmada (dinero validado en bancos o caja)"
+                            }
+                          >
+                            <span className="inline-flex items-center gap-1">
+                              {isToggling ? (
+                                <Loader2 className="w-3 h-3 animate-spin" />
+                              ) : isConfirmed ? (
+                                <ShieldCheck className="w-3.5 h-3.5 text-emerald-600" />
+                              ) : (
+                                <ShieldCheck className="w-3.5 h-3.5 text-amber-600" />
+                              )}
+                              {isConfirmed ? "Confirmada" : "Confirmar"}
+                            </span>
+                            {isConfirmed && ev.confirmedBy && (
+                              <span className="text-[9px] font-normal text-emerald-600/80 leading-tight">
+                                {ev.confirmedBy.split("@")[0]}
+                              </span>
+                            )}
+                          </button>
+                        ) : isConfirmed ? (
                           <div className="inline-flex flex-col items-center">
                             <span
                               className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[11px] font-bold bg-emerald-50 text-emerald-700 border border-emerald-200"
@@ -658,37 +700,6 @@ function EvidenciasPagoContent() {
                           >
                             <Eye className="w-4 h-4" />
                           </button>
-
-                          {/* 1b. Botón Confirmar Pago (Solo Tesorería) */}
-                          {canConfirmTreasury && (
-                            <button
-                              type="button"
-                              onClick={() => handleToggleConfirm(ev)}
-                              disabled={isToggling || (isConfirmed && isLinked)}
-                              className={`p-1.5 rounded-lg transition ${
-                                isToggling
-                                  ? "text-slate-400 cursor-wait"
-                                  : isConfirmed
-                                  ? isLinked
-                                    ? "text-emerald-600 cursor-default"
-                                    : "text-emerald-600 hover:text-emerald-700 hover:bg-emerald-50"
-                                  : "text-amber-600 hover:text-emerald-600 hover:bg-emerald-50"
-                              }`}
-                              title={
-                                isConfirmed
-                                  ? isLinked
-                                    ? `Confirmada por ${ev.confirmedBy || "Tesorería"} (vinculada a anticipo)`
-                                    : `Confirmada por ${ev.confirmedBy || "Tesorería"} (clic para revertir)`
-                                  : "Confirmar recepción de dinero (Tesorería)"
-                              }
-                            >
-                              {isToggling ? (
-                                <Loader2 className="w-4 h-4 animate-spin" />
-                              ) : (
-                                <ShieldCheck className="w-4 h-4" />
-                              )}
-                            </button>
-                          )}
 
                           {/* 2. Botón Crear Anticipo */}
                           <button
@@ -939,6 +950,90 @@ function EvidenciasPagoContent() {
           }
         }}
       />
+
+      {/* MODAL DE CONFIRMACIÓN DE TESORERÍA */}
+      <Dialog
+        open={Boolean(evidenceToConfirm)}
+        onOpenChange={(open) => {
+          if (!open && confirmingId !== evidenceToConfirm?.id) {
+            setEvidenceToConfirm(null);
+          }
+        }}
+      >
+        <DialogContent className="max-w-md w-[94vw] sm:w-full rounded-2xl p-5 sm:p-6">
+          <DialogHeader className="space-y-1.5">
+            <DialogTitle className="text-lg font-bold flex items-center gap-2">
+              <ShieldCheck
+                className={`w-5 h-5 ${
+                  evidenceToConfirm?.confirmed ? "text-amber-600" : "text-emerald-600"
+                }`}
+              />
+              {evidenceToConfirm?.confirmed
+                ? "Revertir Confirmación de Tesorería"
+                : "Confirmar Recepción de Pago"}
+            </DialogTitle>
+            <DialogDescription className="text-xs text-slate-600">
+              {evidenceToConfirm?.confirmed
+                ? "¿Deseas quitar la confirmación de tesorería de este comprobante? Mientras no esté confirmado no se podrán crear anticipos con él."
+                : "¿Confirmas que el dinero de este comprobante efectivamente se ha recibido en bancos o por cualquier otro medio?"}
+            </DialogDescription>
+          </DialogHeader>
+
+          {evidenceToConfirm && (
+            <div className="bg-slate-50 border border-slate-200 rounded-xl p-3 flex items-center gap-3 text-xs">
+              {evidenceToConfirm.imageUrl && (
+                <img
+                  src={evidenceToConfirm.imageUrl}
+                  alt="Comprobante"
+                  className="w-14 h-14 rounded-lg object-cover border border-slate-200 shrink-0 bg-slate-900"
+                />
+              )}
+              <div className="min-w-0 flex-1 space-y-0.5">
+                <p className="font-bold text-slate-900 truncate">
+                  {evidenceToConfirm.clientName}
+                </p>
+                <p className="text-[11px] text-slate-500 truncate">
+                  {evidenceToConfirm.locationName} • {evidenceToConfirm.date || "Sin fecha"}
+                </p>
+                <p className="font-black text-emerald-700 text-sm">
+                  {evidenceToConfirm.amount
+                    ? formatMoney(evidenceToConfirm.amount)
+                    : "Monto no especificado"}
+                </p>
+              </div>
+            </div>
+          )}
+
+          <DialogFooter className="flex flex-row gap-2 justify-end pt-2">
+            <Button
+              type="button"
+              variant="outline"
+              onClick={() => setEvidenceToConfirm(null)}
+              disabled={Boolean(confirmingId)}
+              className="rounded-xl flex-1 sm:flex-none text-xs"
+            >
+              Cancelar
+            </Button>
+            <Button
+              type="button"
+              onClick={executeToggleConfirm}
+              disabled={Boolean(confirmingId)}
+              className={`rounded-xl flex-1 sm:flex-none text-white font-bold text-xs gap-1.5 shadow ${
+                evidenceToConfirm?.confirmed
+                  ? "bg-amber-600 hover:bg-amber-700"
+                  : "bg-emerald-600 hover:bg-emerald-700"
+              }`}
+            >
+              {confirmingId ? (
+                <Loader2 className="w-4 h-4 animate-spin" />
+              ) : (
+                <ShieldCheck className="w-4 h-4" />
+              )}
+              {evidenceToConfirm?.confirmed ? "Sí, Revertir" : "Sí, Confirmar Pago"}
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
     </div>
   );
 }

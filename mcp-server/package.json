@@ -1,0 +1,33 @@
+{
+  "name": "eodc-intelligence-mcp",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Read-only MCP Server (Streamable HTTP + OAuth 2.1 PKCE) for EODC ERP Intelligence",
+  "type": "module",
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "dev": "tsx watch src/index.ts",
+    "build": "tsup src/index.ts --format esm --dts --clean --external @modelcontextprotocol/sdk --external express --external cors --external firebase-admin --external jose --external zod",
+    "start": "node dist/index.js",
+    "typecheck": "tsc --noEmit",
+    "test": "tsx --test tests/*.test.ts"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.12.1",
+    "cors": "^2.8.5",
+    "express": "^5.1.0",
+    "firebase-admin": "^13.7.0",
+    "jose": "^6.0.11",
+    "zod": "^3.25.0"
+  },
+  "devDependencies": {
+    "@types/cors": "^2.8.17",
+    "@types/express": "^5.0.1",
+    "@types/node": "^22.14.0",
+    "tsup": "^8.5.0",
+    "tsx": "^4.19.3",
+    "typescript": "^5.8.2"
+  }
+}

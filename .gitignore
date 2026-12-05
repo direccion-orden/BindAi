@@ -32,6 +32,7 @@ yarn-error.log*
 
 # env files (can opt-in for committing if needed)
 .env*
+!mcp-server/.env.example
 
 # vercel
 .vercel
@@ -49,3 +50,5 @@ scratch/temp_token.txt
 /legacy-worktree
 /scratch
 /backups
+/mcp-server/node_modules
+/mcp-server/dist

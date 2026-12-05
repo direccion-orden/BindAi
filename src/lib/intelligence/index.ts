@@ -1,0 +1,124 @@
+export {
+  clearIntelligenceCache,
+  fetchBankAccountTransactions,
+  fetchCompanyCollection,
+  type RawRecord,
+} from "./firestoreLoader";
+
+export {
+  MONTH_NAMES_ES,
+  MONTH_SHORT_ES,
+  addDaysISO,
+  addToAgingBuckets,
+  classifyAgingBucket,
+  createEmptyAgingBuckets,
+  daysBetweenISO,
+  getMexicoTodayISO,
+  isISODateInRange,
+  lastDayOfMonthISO,
+  normalizeDateToMexicoISO,
+  parseISODateParts,
+  resolvePeriodRange,
+} from "./dateUtils";
+
+export { normalizeText, roundMoney, roundPct, toNumber } from "./normalize";
+
+export type {
+  AgingBuckets,
+  IntelligenceMetadata,
+  IntelligenceResult,
+  PeriodFilter,
+  PeriodPreset,
+  ResolvedDateRange,
+} from "./types";
+
+export {
+  computeSalesBreakdown,
+  computeSalesDocumentsList,
+  computeSalesSummary,
+  getSalesBreakdown,
+  getSalesSummary,
+  listSalesDocuments,
+  loadSalesDataset,
+  type SalesBreakdownData,
+  type SalesBreakdownDimension,
+  type SalesBreakdownRow,
+  type SalesDocumentItem,
+  type SalesDocumentRow,
+  type SalesDocumentsListData,
+  type SalesFilterOptions,
+  type SalesInputDataset,
+  type SalesSummaryData,
+} from "./sales";
+
+export {
+  buildCostCenterLookup,
+  classifyExpenseForPnl,
+  classifyOpexBucket,
+  classifyPostEbitda,
+  computePnlStatement,
+  deduplicateExpensesAndInbox,
+  getPnlStatement,
+  isBalanceSheetPassThrough,
+  isCostoOperativo,
+  loadPnlDataset,
+  resolveCostCenterName,
+  type CostCenterLookup,
+  type PnlClassification,
+  type PnlColumnTotals,
+  type PnlComparisonMode,
+  type PnlCostCenterLine,
+  type PnlInputDataset,
+  type PnlQueryOptions,
+  type PnlStatementData,
+} from "./pnl";
+
+export {
+  computeRealCashFlow,
+  getRealCashFlow,
+  loadCashFlowDataset,
+  type BankAccountBalanceRow,
+  type BankAccountWithTransactions,
+  type CashFlowInputDataset,
+  type CashFlowQueryOptions,
+  type RealCashFlowData,
+} from "./cashFlow";
+
+export {
+  computeExpensesAndCostsList,
+  listExpensesAndCosts,
+  type ExpenseRecordRow,
+  type ExpensesInputDataset,
+  type ExpensesListData,
+  type ExpensesListOptions,
+} from "./expenses";
+
+export {
+  computeAccountsReceivableSummary,
+  computeClientReceivableDetail,
+  getAccountsReceivableSummary,
+  getClientReceivableDetail,
+  isDocumentPaymentMatch,
+  loadAccountsReceivableDataset,
+  type AccountsReceivableFilterOptions,
+  type AccountsReceivableInputDataset,
+  type AccountsReceivableSummaryData,
+  type ClientReceivableDetailData,
+  type ClientReceivableGroup,
+  type ReceivableDocRow,
+} from "./accountsReceivable";
+
+export {
+  computeAccountsPayableSummary,
+  computeProviderPayableDetail,
+  getAccountsPayableSummary,
+  getProviderPayableDetail,
+  loadAccountsPayableDataset,
+  type AccountsPayableFilterOptions,
+  type AccountsPayableInputDataset,
+  type AccountsPayableSummaryData,
+  type PayableDocRow,
+  type PayableDocType,
+  type ProviderPayableDetailData,
+  type ProviderPayableGroup,
+} from "./accountsPayable";

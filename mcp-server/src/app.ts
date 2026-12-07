@@ -51,15 +51,17 @@ export function createApp(deps: AppDependencies): Express {
   app.use(express.json({ limit: "1mb" }));
   app.use(express.urlencoded({ extended: false }));
 
-  // Healthcheck
-  app.get("/healthz", (_req: Request, res: Response) => {
+  // Healthcheck (/health is not reserved by Cloud Run GFE; keep /healthz for local probes)
+  const sendHealth = (_req: Request, res: Response) => {
     res.json({
       status: "ok",
       service: "eodc-intelligence-mcp",
       readOnly: true,
       timestamp: new Date().toISOString(),
     });
-  });
+  };
+  app.get("/health", sendHealth);
+  app.get("/healthz", sendHealth);
 
   // OAuth 2.1 PKCE + Discovery + Dynamic Client Registration
   app.use(createOAuthRouter(config, authorizer));

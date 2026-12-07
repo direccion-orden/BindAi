@@ -44,8 +44,8 @@ gcloud services enable `
   --project=$ProjectId
 
 Write-Host "==> Verificando Artifact Registry ($RepoName en $Region)..." -ForegroundColor Cyan
-$repoExists = gcloud artifacts repositories describe $RepoName --location=$Region --project=$ProjectId 2>$null
-if ($LASTEXITCODE -ne 0) {
+$existingRepo = (gcloud artifacts repositories list --location=$Region --project=$ProjectId --filter="name.basename():$RepoName" --format="value(name)")
+if (-not $existingRepo) {
   gcloud artifacts repositories create $RepoName `
     --repository-format=docker `
     --location=$Region `
@@ -55,8 +55,8 @@ if ($LASTEXITCODE -ne 0) {
 
 $SaEmail = "${ServiceAccountName}@${ProjectId}.iam.gserviceaccount.com"
 Write-Host "==> Verificando Service Account solo lectura ($SaEmail)..." -ForegroundColor Cyan
-$saExists = gcloud iam service-accounts describe $SaEmail --project=$ProjectId 2>$null
-if ($LASTEXITCODE -ne 0) {
+$existingSa = (gcloud iam service-accounts list --project=$ProjectId --filter="email:$SaEmail" --format="value(email)")
+if (-not $existingSa) {
   gcloud iam service-accounts create $ServiceAccountName `
     --display-name="EODC Intelligence MCP (Firestore & Auth Read-Only)" `
     --project=$ProjectId
@@ -74,8 +74,8 @@ gcloud projects add-iam-policy-binding $ProjectId `
   --condition=None | Out-Null
 
 Write-Host "==> Verificando secreto OAuth ($SecretName) en Secret Manager..." -ForegroundColor Cyan
-$secretExists = gcloud secrets describe $SecretName --project=$ProjectId 2>$null
-if ($LASTEXITCODE -ne 0) {
+$existingSecret = (gcloud secrets list --project=$ProjectId --filter="name.basename():$SecretName" --format="value(name)")
+if (-not $existingSecret) {
   $bytes = New-Object byte[] 32
   [System.Security.Cryptography.RandomNumberGenerator]::Fill($bytes)
   $hexSecret = [System.BitConverter]::ToString($bytes).Replace("-", "").ToLowerInvariant()
@@ -127,13 +127,24 @@ gcloud run services update $ServiceName `
   --update-env-vars="MCP_BASE_URL=$ServiceUrl"
 
 Write-Host "==> Validando endpoints en vivo ($ServiceUrl)..." -ForegroundColor Cyan
-$health = Invoke-RestMethod -Uri "$ServiceUrl/healthz" -Method Get
-$prm = Invoke-RestMethod -Uri "$ServiceUrl/.well-known/oauth-protected-resource" -Method Get
-$asMeta = Invoke-RestMethod -Uri "$ServiceUrl/.well-known/oauth-authorization-server" -Method Get
-
-Write-Host "Health: $($health.status) | ReadOnly: $($health.readOnly)" -ForegroundColor Green
-Write-Host "Resource: $($prm.resource)" -ForegroundColor Green
-Write-Host "Auth Endpoint: $($asMeta.authorization_endpoint)" -ForegroundColor Green
+node -e "
+(async () => {
+  const base = process.argv[1];
+  const health = await (await fetch(base + '/health')).json();
+  const prm = await (await fetch(base + '/.well-known/oauth-protected-resource')).json();
+  const asMeta = await (await fetch(base + '/.well-known/oauth-authorization-server')).json();
+  const mcp = await fetch(base + '/mcp', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
+  if (health.status !== 'ok') throw new Error('Health check failed');
+  if (mcp.status !== 401) throw new Error('Expected 401 on unauthenticated /mcp, got ' + mcp.status);
+  console.log('Health:', health.status, '| ReadOnly:', health.readOnly);
+  console.log('Resource:', prm.resource);
+  console.log('Auth Endpoint:', asMeta.authorization_endpoint);
+  console.log('Unauth /mcp status:', mcp.status, '| WWW-Authenticate present:', Boolean(mcp.headers.get('www-authenticate')));
+})().catch((e) => { console.error(e); process.exit(1); });
+" $ServiceUrl
+if ($LASTEXITCODE -ne 0) {
+  throw "Fallo la validacion en vivo de los endpoints."
+}
 Write-Host ""
 Write-Host "Despliegue completado. URL MCP para ChatGPT: $ServiceUrl/mcp" -ForegroundColor Yellow
 Write-Host "Recuerda verificar que '$(([Uri]$ServiceUrl).Host)' este en Firebase Authentication > Settings > Authorized domains." -ForegroundColor Yellow

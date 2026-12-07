@@ -315,10 +315,11 @@ export function createOAuthRouter(config: ServerConfig, authorizer: UserAuthoriz
   </div>
   <script type="module">
     import { initializeApp } from "https://www.gstatic.com/firebasejs/11.6.0/firebase-app.js";
-    import { getAuth, GoogleAuthProvider, signInWithPopup } from "https://www.gstatic.com/firebasejs/11.6.0/firebase-auth.js";
+    import { getAuth, GoogleAuthProvider, signInWithPopup, signInWithRedirect, getRedirectResult } from "https://www.gstatic.com/firebasejs/11.6.0/firebase-auth.js";
 
     const firebaseConfig = ${firebaseConfigJson};
     const oauthParams = ${oauthPayloadJson};
+    const STORAGE_KEY = "eodc_mcp_oauth_params";
     const btn = document.getElementById("loginBtn");
     const errBox = document.getElementById("errorBox");
 
@@ -327,6 +328,23 @@ export function createOAuthRouter(config: ServerConfig, authorizer: UserAuthoriz
       errBox.style.display = "block";
       btn.disabled = false;
       btn.textContent = "Iniciar sesión con Google (@${escapeHtml(config.allowedEmailDomain)})";
+    };
+
+    const completeOAuthWithUser = async (user, paramsToUse) => {
+      btn.disabled = true;
+      btn.textContent = "Verificando acceso...";
+      const idToken = await user.getIdToken(true);
+      const resp = await fetch("/oauth/authorize/callback", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ ...paramsToUse, id_token: idToken }),
+      });
+      const data = await resp.json();
+      if (!resp.ok || !data.redirect_to) {
+        throw new Error(data.error_description || data.error || "No autorizado");
+      }
+      sessionStorage.removeItem(STORAGE_KEY);
+      window.location.href = data.redirect_to;
     };
 
     if (!firebaseConfig.apiKey || !firebaseConfig.projectId) {
@@ -338,24 +356,33 @@ export function createOAuthRouter(config: ServerConfig, authorizer: UserAuthoriz
       const provider = new GoogleAuthProvider();
       provider.setCustomParameters({ hd: "${escapeHtml(config.allowedEmailDomain)}", prompt: "select_account" });
 
+      // Handle redirect fallback result if popup was blocked
+      getRedirectResult(auth)
+        .then(async (redirectResult) => {
+          if (redirectResult && redirectResult.user) {
+            const savedRaw = sessionStorage.getItem(STORAGE_KEY);
+            const paramsToUse = savedRaw ? JSON.parse(savedRaw) : oauthParams;
+            await completeOAuthWithUser(redirectResult.user, paramsToUse);
+          }
+        })
+        .catch((e) => {
+          showError(e && e.message ? e.message : "Error al completar inicio de sesión");
+        });
+
       btn.addEventListener("click", async () => {
         errBox.style.display = "none";
         btn.disabled = true;
         btn.textContent = "Verificando acceso...";
         try {
           const result = await signInWithPopup(auth, provider);
-          const idToken = await result.user.getIdToken(true);
-          const resp = await fetch("/oauth/authorize/callback", {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ ...oauthParams, id_token: idToken }),
-          });
-          const data = await resp.json();
-          if (!resp.ok || !data.redirect_to) {
-            throw new Error(data.error_description || data.error || "No autorizado");
-          }
-          window.location.href = data.redirect_to;
+          await completeOAuthWithUser(result.user, oauthParams);
         } catch (e) {
+          const code = e && e.code ? String(e.code) : "";
+          if (code === "auth/popup-blocked" || code === "auth/operation-not-supported-in-this-environment") {
+            sessionStorage.setItem(STORAGE_KEY, JSON.stringify(oauthParams));
+            await signInWithRedirect(auth, provider);
+            return;
+          }
           showError(e && e.message ? e.message : "Error al iniciar sesión");
         }
       });

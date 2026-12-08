@@ -12,6 +12,7 @@ import { AplicarAnticipoModal } from "@/components/anticipos/AplicarAnticipoModa
 import { DetalleAnticipoModal } from "@/components/anticipos/DetalleAnticipoModal";
 import { useAuth } from "@/context/AuthContext";
 import { getLocalDateString } from "@/lib/utils";
+import { isPdfEvidence } from "@/lib/utils/evidenceFile";
 import { RefreshCw } from "lucide-react";
 
 export default function DashboardPage() {
@@ -298,7 +299,7 @@ export default function DashboardPage() {
                     <TableCell className="hidden md:table-cell">
                       {a.imageUrl ? (
                         <a href={a.imageUrl} target="_blank" rel="noreferrer" onClick={e => e.stopPropagation()} className="text-primary hover:underline text-xs shrink-0 line-clamp-1 block max-w-16">
-                          Ver Foto
+                          {isPdfEvidence(a) ? "Ver PDF" : "Ver Foto"}
                         </a>
                       ) : '-'}
                     </TableCell>

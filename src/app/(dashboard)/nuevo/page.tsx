@@ -8,6 +8,13 @@ import { Camera, Image as ImageIcon, Loader2, Search, CheckCircle2, AlertCircle,
 import { ref, uploadBytes, getDownloadURL } from "firebase/storage";
 import { collection, addDoc, serverTimestamp, query as firestoreQuery, orderBy, limit, getDocs, getDoc, where, onSnapshot, doc, updateDoc, increment } from "firebase/firestore";
 import { PaymentEvidencePickerModal } from "@/components/evidencias-pago/PaymentEvidencePickerModal";
+import { EvidencePreview } from "@/components/evidencias-pago/EvidencePreview";
+import {
+  isSupportedEvidenceFile,
+  isPdfEvidence,
+  getEvidenceFileType,
+  getEvidenceMimeType,
+} from "@/lib/utils/evidenceFile";
 import { db, storage } from "@/lib/firebase/client";
 import { useAuth } from "@/context/AuthContext";
 import { formatMoney } from "@/lib/utils";
@@ -171,6 +178,14 @@ export default function NuevoAnticipoPage() {
   const handleImageChange = (e: React.ChangeEvent<HTMLInputElement>) => {
     if (e.target.files && e.target.files[0]) {
       const file = e.target.files[0];
+      if (!isSupportedEvidenceFile(file)) {
+        alert("Formato no válido. Solo se permiten imágenes o archivos PDF.");
+        e.target.value = "";
+        return;
+      }
+      if (imagePreview?.startsWith("blob:")) {
+        URL.revokeObjectURL(imagePreview);
+      }
       setImageFile(file);
       setImagePreview(URL.createObjectURL(file));
       setSelectedEvidence(null);
@@ -205,6 +220,9 @@ export default function NuevoAnticipoPage() {
   };
 
   const handleClearEvidence = () => {
+    if (imagePreview?.startsWith("blob:")) {
+      URL.revokeObjectURL(imagePreview);
+    }
     setSelectedEvidence(null);
     setImagePreview(null);
     setImageFile(null);
@@ -253,13 +271,23 @@ export default function NuevoAnticipoPage() {
         }
       }
       let finalImageUrl = "";
-      
+      let finalFileType: string | null = null;
+      let finalFileName: string | null = null;
+      let finalMimeType: string | null = null;
+
       if (imageFile) {
+        const mimeType = getEvidenceMimeType(imageFile);
         const storageRef = ref(storage, `anticipos/${Date.now()}_${imageFile.name}`);
-        const snapshot = await uploadBytes(storageRef, imageFile);
+        const snapshot = await uploadBytes(storageRef, imageFile, { contentType: mimeType });
         finalImageUrl = await getDownloadURL(snapshot.ref);
+        finalFileType = getEvidenceFileType(imageFile);
+        finalFileName = imageFile.name;
+        finalMimeType = mimeType;
       } else if (selectedEvidence?.imageUrl) {
         finalImageUrl = selectedEvidence.imageUrl;
+        finalFileType = isPdfEvidence(selectedEvidence) ? "pdf" : "image";
+        finalFileName = selectedEvidence.fileName || null;
+        finalMimeType = selectedEvidence.mimeType || null;
       }
 
       // 1. Obtener último Folio
@@ -326,6 +354,9 @@ export default function NuevoAnticipoPage() {
         paymentTermId: parseInt(selectedPaymentTerm),
         paymentTermName: termName,
         imageUrl: finalImageUrl,
+        ...(finalFileType ? { fileType: finalFileType } : {}),
+        ...(finalFileName ? { fileName: finalFileName } : {}),
+        ...(finalMimeType ? { mimeType: finalMimeType } : {}),
         paymentEvidenceId: selectedEvidence ? selectedEvidence.id : null,
         receivedAt,
         createdBy: user?.email,
@@ -478,10 +509,11 @@ export default function NuevoAnticipoPage() {
                           }`}
                         >
                           <div className="w-14 h-14 rounded-lg overflow-hidden bg-slate-900 shrink-0 border border-slate-200">
-                            <img
+                            <EvidencePreview
                               src={ev.imageUrl}
+                              evidence={ev}
+                              mode="thumbnail"
                               alt="Comprobante"
-                              className="w-full h-full object-cover"
                             />
                           </div>
                           <div className="flex-1 min-w-0 text-xs space-y-0.5">
@@ -676,17 +708,27 @@ export default function NuevoAnticipoPage() {
           <div className="flex flex-col gap-4">
             {imagePreview && (
               <div className="relative w-full h-56 rounded-xl overflow-hidden border bg-slate-900 flex items-center justify-center">
-                {/* eslint-disable-next-line @next/next/no-img-element */}
-                <img src={imagePreview} alt="Evidencia" className="object-contain w-full h-full" />
+                <EvidencePreview
+                  src={imagePreview}
+                  file={imageFile}
+                  evidence={selectedEvidence}
+                  mode="preview"
+                  alt="Evidencia"
+                  className={
+                    isPdfEvidence(imageFile ?? selectedEvidence ?? imagePreview)
+                      ? "w-full h-full"
+                      : "object-contain w-full h-full"
+                  }
+                />
                 
-                <div className="absolute top-2 left-2">
+                <div className="z-10 absolute top-2 left-2">
                   {selectedEvidence ? (
                     <span className="bg-indigo-600 text-white text-xs px-2.5 py-1 rounded-full font-medium shadow flex items-center gap-1.5">
                       <CheckCircle2 className="w-3.5 h-3.5" /> Evidencia vinculada
                     </span>
                   ) : (
                     <span className="bg-slate-800/80 text-white text-xs px-2.5 py-1 rounded-full font-medium shadow">
-                      Imagen cargada
+                      {isPdfEvidence(imageFile ?? imagePreview) ? "PDF cargado" : "Imagen cargada"}
                     </span>
                   )}
                 </div>
@@ -696,7 +738,7 @@ export default function NuevoAnticipoPage() {
                   variant="destructive" 
                   size="sm" 
                   onClick={handleClearEvidence}
-                  className="absolute top-2 right-2 shadow"
+                  className="z-10 absolute top-2 right-2 shadow"
                 >
                   Quitar
                 </Button>
@@ -719,10 +761,10 @@ export default function NuevoAnticipoPage() {
 
                 <label className="flex-1 flex flex-col items-center justify-center border-2 border-dashed rounded-md p-6 cursor-pointer hover:bg-muted/50 transition-colors">
                   <ImageIcon className="h-8 w-8 text-muted-foreground mb-2" />
-                  <span className="text-sm font-medium">Subir Imagen</span>
+                  <span className="text-sm font-medium">Subir Imagen o PDF</span>
                   <input 
                     type="file" 
-                    accept="image/*" 
+                    accept="image/*,application/pdf,.pdf" 
                     className="hidden" 
                     onChange={handleImageChange}
                   />

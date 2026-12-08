@@ -4,12 +4,19 @@ import React, { useState, useRef } from "react";
 import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogDescription, DialogFooter } from "@/components/ui/dialog";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
-import { Camera, Image as ImageIcon, Loader2, X, Check, Search, AlertCircle, Building2, User } from "lucide-react";
+import { Camera, Image as ImageIcon, Loader2, X, Check, Search, AlertCircle, Building2, User, FileText } from "lucide-react";
 import { ref, uploadBytes, getDownloadURL } from "firebase/storage";
 import { collection, addDoc, serverTimestamp } from "firebase/firestore";
 import { db, storage } from "@/lib/firebase/client";
 import { useAuth } from "@/context/AuthContext";
 import { getLocalDateString } from "@/lib/utils";
+import { EvidencePreview } from "@/components/evidencias-pago/EvidencePreview";
+import {
+  isSupportedEvidenceFile,
+  isPdfEvidence,
+  getEvidenceFileType,
+  getEvidenceMimeType,
+} from "@/lib/utils/evidenceFile";
 
 interface PaymentEvidenceUploadModalProps {
   isOpen: boolean;
@@ -55,6 +62,9 @@ export function PaymentEvidenceUploadModal({
   };
 
   const resetForm = () => {
+    if (imagePreview?.startsWith("blob:")) {
+      URL.revokeObjectURL(imagePreview);
+    }
     setImageFile(null);
     setImagePreview(null);
     setClientSearch("");
@@ -70,6 +80,14 @@ export function PaymentEvidenceUploadModal({
   const handleFileChange = (e: React.ChangeEvent<HTMLInputElement>) => {
     if (e.target.files && e.target.files[0]) {
       const file = e.target.files[0];
+      if (!isSupportedEvidenceFile(file)) {
+        setErrorMessage("Formato no válido. Solo se permiten imágenes o archivos PDF.");
+        e.target.value = "";
+        return;
+      }
+      if (imagePreview?.startsWith("blob:")) {
+        URL.revokeObjectURL(imagePreview);
+      }
       setImageFile(file);
       setImagePreview(URL.createObjectURL(file));
       setErrorMessage("");
@@ -88,7 +106,7 @@ export function PaymentEvidenceUploadModal({
     setErrorMessage("");
 
     if (!imageFile) {
-      setErrorMessage("Debes capturar o seleccionar la foto del comprobante.");
+      setErrorMessage("Debes capturar o seleccionar una imagen o PDF del comprobante.");
       return;
     }
     if (!selectedClient) {
@@ -107,7 +125,8 @@ export function PaymentEvidenceUploadModal({
       const cleanFileName = imageFile.name.replace(/[^a-zA-Z0-9._-]/g, "_");
       const storagePath = `companies/${companyId}/payment_evidences/${Date.now()}_${cleanFileName}`;
       const storageRef = ref(storage, storagePath);
-      const snapshot = await uploadBytes(storageRef, imageFile);
+      const mimeType = getEvidenceMimeType(imageFile);
+      const snapshot = await uploadBytes(storageRef, imageFile, { contentType: mimeType });
       const imageUrl = await getDownloadURL(snapshot.ref);
 
       const locationObj = locations.find((l) => l.id === selectedLocationId);
@@ -121,6 +140,9 @@ export function PaymentEvidenceUploadModal({
         locationId: selectedLocationId,
         locationName,
         imageUrl,
+        fileType: getEvidenceFileType(imageFile),
+        fileName: imageFile.name,
+        mimeType,
         date: date || getLocalDateString(new Date()),
         amount: amount ? parseFloat(amount) : null,
         notes: notes.trim(),
@@ -153,7 +175,7 @@ export function PaymentEvidenceUploadModal({
             Nueva Evidencia de Pago
           </DialogTitle>
           <DialogDescription className="text-xs text-muted-foreground">
-            Sube o toma una foto del comprobante de pago para asociarlo a un cliente y sucursal.
+            Sube una foto o archivo PDF del comprobante de pago para asociarlo a un cliente y sucursal.
           </DialogDescription>
         </DialogHeader>
 
@@ -168,7 +190,7 @@ export function PaymentEvidenceUploadModal({
           {/* FOTO / COMPROBANTE (OBLIGATORIO) */}
           <div className="space-y-2">
             <label className="text-xs font-bold text-slate-700 uppercase tracking-wider flex items-center justify-between">
-              <span>Foto del Comprobante <span className="text-rose-500">*</span></span>
+              <span>Comprobante (Imagen o PDF) <span className="text-rose-500">*</span></span>
               {imageFile && (
                 <span className="text-[10px] text-emerald-600 font-semibold lowercase">
                   ✓ {(imageFile.size / 1024).toFixed(0)} KB
@@ -178,19 +200,30 @@ export function PaymentEvidenceUploadModal({
 
             {imagePreview ? (
               <div className="relative rounded-xl border border-slate-200 overflow-hidden bg-slate-900/5 group flex items-center justify-center max-h-56">
-                <img
+                <EvidencePreview
                   src={imagePreview}
+                  file={imageFile}
+                  mode="preview"
                   alt="Vista previa"
-                  className="w-full h-auto max-h-56 object-contain bg-slate-950/20"
+                  className={isPdfEvidence(imageFile ?? imagePreview) ? "h-56" : "w-full h-auto max-h-56 bg-slate-950/20"}
                 />
+                {isPdfEvidence(imageFile ?? imagePreview) && imageFile && (
+                  <span className="z-10 absolute top-2 left-2 bg-slate-900/80 text-white text-[10px] font-semibold px-2.5 py-1 rounded-full flex items-center gap-1 max-w-[75%] truncate shadow">
+                    <FileText className="w-3 h-3 shrink-0 text-rose-300" />
+                    <span className="truncate">{imageFile.name}</span>
+                  </span>
+                )}
                 <button
                   type="button"
                   onClick={() => {
+                    if (imagePreview?.startsWith("blob:")) {
+                      URL.revokeObjectURL(imagePreview);
+                    }
                     setImageFile(null);
                     setImagePreview(null);
                   }}
-                  className="absolute top-2 right-2 bg-slate-900/80 hover:bg-rose-600 text-white p-1.5 rounded-full transition shadow"
-                  title="Eliminar foto"
+                  className="z-10 absolute top-2 right-2 bg-slate-900/80 hover:bg-rose-600 text-white p-1.5 rounded-full transition shadow"
+                  title="Eliminar comprobante"
                 >
                   <X className="w-4 h-4" />
                 </button>
@@ -210,7 +243,7 @@ export function PaymentEvidenceUploadModal({
                   <span className="text-[10px] text-indigo-600">Abrir cámara</span>
                 </button>
 
-                {/* Botón Galería / Archivo */}
+                {/* Botón Galería / Archivo / PDF */}
                 <button
                   type="button"
                   onClick={() => fileInputRef.current?.click()}
@@ -219,8 +252,8 @@ export function PaymentEvidenceUploadModal({
                   <div className="p-2.5 rounded-full bg-slate-700 text-white mb-2 shadow-sm group-hover:scale-105 transition">
                     <ImageIcon className="w-5 h-5" />
                   </div>
-                  <span className="text-xs font-bold text-slate-800">Galería</span>
-                  <span className="text-[10px] text-slate-500">Elegir archivo</span>
+                  <span className="text-xs font-bold text-slate-800">Archivo / PDF</span>
+                  <span className="text-[10px] text-slate-500">Imagen o PDF</span>
                 </button>
               </div>
             )}
@@ -237,7 +270,7 @@ export function PaymentEvidenceUploadModal({
             <input
               ref={fileInputRef}
               type="file"
-              accept="image/*"
+              accept="image/*,application/pdf,.pdf"
               className="hidden"
               onChange={handleFileChange}
             />

@@ -21,6 +21,8 @@ import {
 import { db } from "@/lib/firebase/client";
 import { useAuth } from "@/context/AuthContext";
 import { getLocalDateString } from "@/lib/utils";
+import { EvidencePreview } from "@/components/evidencias-pago/EvidencePreview";
+import { isPdfEvidence } from "@/lib/utils/evidenceFile";
 
 const PAYMENT_TERMS = [
   { id: "3", name: "Transferencia Electrónica" },
@@ -203,6 +205,9 @@ export function PaymentEvidenceLinkModal({
         paymentTermId: parseInt(selectedPaymentTerm),
         paymentTermName: termName,
         imageUrl: evidence.imageUrl,
+        ...(isPdfEvidence(evidence) ? { fileType: "pdf" } : {}),
+        ...(evidence.fileName ? { fileName: evidence.fileName } : {}),
+        ...(evidence.mimeType ? { mimeType: evidence.mimeType } : {}),
         paymentEvidenceId: evidence.id,
         receivedAt: date,
         createdBy: user?.email || "Usuario",
@@ -270,18 +275,24 @@ export function PaymentEvidenceLinkModal({
         {/* TARJETA RESUMEN DE LA EVIDENCIA (FOTO + CLIENTE + SUCURSAL) */}
         <div className="p-3 bg-indigo-50/60 border border-indigo-100 rounded-xl flex items-center gap-3">
           {evidence.imageUrl && (
-            <div className="relative group shrink-0">
-              <img
+            <div
+              className="relative group shrink-0 w-16 h-16 rounded-lg overflow-hidden border border-indigo-200 shadow-sm cursor-pointer bg-slate-900"
+              onClick={() => setIsFullImageOpen(true)}
+            >
+              <EvidencePreview
                 src={evidence.imageUrl}
+                evidence={evidence}
+                mode="thumbnail"
                 alt="Comprobante"
-                className="w-16 h-16 object-cover rounded-lg border border-indigo-200 shadow-sm cursor-pointer"
-                onClick={() => setIsFullImageOpen(true)}
               />
               <button
                 type="button"
-                onClick={() => setIsFullImageOpen(true)}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  setIsFullImageOpen(true);
+                }}
                 className="absolute inset-0 bg-black/40 opacity-0 group-hover:opacity-100 flex items-center justify-center text-white rounded-lg transition"
-                title="Ver imagen completa"
+                title={isPdfEvidence(evidence) ? "Ver PDF completo" : "Ver imagen completa"}
               >
                 <Eye className="w-4 h-4" />
               </button>
@@ -310,14 +321,20 @@ export function PaymentEvidenceLinkModal({
           </div>
         </div>
 
-        {/* MODAL LIGHTBOX PARA LA IMAGEN COMPLETA */}
+        {/* MODAL LIGHTBOX PARA LA IMAGEN / PDF COMPLETO */}
         {isFullImageOpen && (
           <Dialog open={isFullImageOpen} onOpenChange={setIsFullImageOpen}>
-            <DialogContent className="max-w-2xl p-2 bg-black/90 border-0 rounded-2xl flex items-center justify-center">
-              <img
+            <DialogContent className="max-w-3xl p-2 bg-black/90 border-0 rounded-2xl flex items-center justify-center">
+              <EvidencePreview
                 src={evidence.imageUrl}
+                evidence={evidence}
+                mode="preview"
                 alt="Comprobante completo"
-                className="max-h-[85vh] w-auto object-contain rounded-xl"
+                className={
+                  isPdfEvidence(evidence)
+                    ? "w-full h-[80vh] rounded-xl"
+                    : "max-h-[85vh] w-auto object-contain rounded-xl"
+                }
               />
             </DialogContent>
           </Dialog>

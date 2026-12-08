@@ -37,6 +37,8 @@ import { PaymentEvidenceUploadModal } from "@/components/evidencias-pago/Payment
 import { PaymentEvidenceViewModal } from "@/components/evidencias-pago/PaymentEvidenceViewModal";
 import { PaymentEvidenceEditModal } from "@/components/evidencias-pago/PaymentEvidenceEditModal";
 import { PaymentEvidenceLinkModal } from "@/components/evidencias-pago/PaymentEvidenceLinkModal";
+import { EvidencePreview } from "@/components/evidencias-pago/EvidencePreview";
+import { isPdfEvidence } from "@/lib/utils/evidenceFile";
 import { canConfirmPaymentEvidence } from "@/lib/permissions/treasury";
 
 function EvidenciasPagoContent() {
@@ -561,17 +563,19 @@ function EvidenciasPagoContent() {
                         {ev.date || "Sin fecha"}
                       </td>
 
-                      {/* Miniatura Foto */}
+                      {/* Miniatura Foto / PDF */}
                       <td className="py-2.5 px-3">
                         <div
                           onClick={() => setSelectedEvidenceForView(ev)}
                           className="w-12 h-12 rounded-lg bg-slate-950 overflow-hidden cursor-pointer relative group-hover:ring-2 group-hover:ring-indigo-500 transition shadow-sm shrink-0 flex items-center justify-center"
-                          title="Hacer clic para ver foto"
+                          title={isPdfEvidence(ev) ? "Hacer clic para ver PDF" : "Hacer clic para ver foto"}
                         >
-                          <img
+                          <EvidencePreview
                             src={ev.imageUrl}
+                            evidence={ev}
+                            mode="thumbnail"
                             alt="Miniatura"
-                            className="w-full h-full object-cover group-hover:scale-105 transition"
+                            imgClassName="w-full h-full object-cover group-hover:scale-105 transition"
                           />
                         </div>
                       </td>
@@ -773,10 +777,11 @@ function EvidenciasPagoContent() {
                       onClick={() => setSelectedEvidenceForView(ev)}
                       className="w-16 h-16 rounded-xl bg-slate-950 overflow-hidden relative shrink-0 shadow-sm flex items-center justify-center cursor-pointer"
                     >
-                      <img
+                      <EvidencePreview
                         src={ev.imageUrl}
-                        alt="Foto"
-                        className="w-full h-full object-cover"
+                        evidence={ev}
+                        mode="thumbnail"
+                        alt="Comprobante"
                       />
                     </div>
 
@@ -982,11 +987,14 @@ function EvidenciasPagoContent() {
           {evidenceToConfirm && (
             <div className="bg-slate-50 border border-slate-200 rounded-xl p-3 flex items-center gap-3 text-xs">
               {evidenceToConfirm.imageUrl && (
-                <img
-                  src={evidenceToConfirm.imageUrl}
-                  alt="Comprobante"
-                  className="w-14 h-14 rounded-lg object-cover border border-slate-200 shrink-0 bg-slate-900"
-                />
+                <div className="w-14 h-14 rounded-lg overflow-hidden border border-slate-200 shrink-0 bg-slate-900">
+                  <EvidencePreview
+                    src={evidenceToConfirm.imageUrl}
+                    evidence={evidenceToConfirm}
+                    mode="thumbnail"
+                    alt="Comprobante"
+                  />
+                </div>
               )}
               <div className="min-w-0 flex-1 space-y-0.5">
                 <p className="font-bold text-slate-900 truncate">

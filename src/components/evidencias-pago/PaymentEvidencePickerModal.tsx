@@ -9,6 +9,7 @@ import { collection, query, where, getDocs } from "firebase/firestore";
 import { db } from "@/lib/firebase/client";
 import { useAuth } from "@/context/AuthContext";
 import { formatMoney } from "@/lib/utils";
+import { EvidencePreview } from "@/components/evidencias-pago/EvidencePreview";
 
 interface PaymentEvidencePickerModalProps {
   isOpen: boolean;
@@ -141,10 +142,12 @@ export function PaymentEvidencePickerModal({
                 >
                   <div className="flex gap-3">
                     <div className="w-20 h-20 rounded-lg overflow-hidden bg-slate-900 shrink-0 border border-slate-100 flex items-center justify-center">
-                      <img
+                      <EvidencePreview
                         src={ev.imageUrl}
+                        evidence={ev}
+                        mode="thumbnail"
                         alt="Miniatura"
-                        className="w-full h-full object-cover group-hover:scale-105 transition"
+                        imgClassName="w-full h-full object-cover group-hover:scale-105 transition"
                       />
                     </div>
                     <div className="space-y-1 text-xs truncate">

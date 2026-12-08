@@ -5,6 +5,8 @@ import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogFooter } from "
 import { Button } from "@/components/ui/button";
 import { ExternalLink, Calendar, Building2, User, CheckCircle2, Clock, DollarSign, FileText, ShieldCheck, Lock } from "lucide-react";
 import { formatMoney } from "@/lib/utils";
+import { EvidencePreview } from "@/components/evidencias-pago/EvidencePreview";
+import { isPdfEvidence } from "@/lib/utils/evidenceFile";
 
 interface PaymentEvidenceViewModalProps {
   evidence: any | null;
@@ -17,6 +19,7 @@ export function PaymentEvidenceViewModal({ evidence, isOpen, onClose }: PaymentE
 
   const isLinked = evidence.status === "linked";
   const isConfirmed = Boolean(evidence.confirmed);
+  const isPdf = isPdfEvidence(evidence);
 
   return (
     <Dialog open={isOpen} onOpenChange={(open) => { if (!open) onClose(); }}>
@@ -41,21 +44,27 @@ export function PaymentEvidenceViewModal({ evidence, isOpen, onClose }: PaymentE
         </DialogHeader>
 
         <div className="space-y-4 pt-2">
-          {/* FOTO CON ZOOM / VISTA PREVIA */}
-          <div className="relative rounded-xl overflow-hidden bg-slate-950 flex items-center justify-center min-h-64 max-h-[50vh] border border-slate-200">
-            <img
+          {/* FOTO / PDF CON VISTA PREVIA */}
+          <div
+            className={`relative rounded-xl overflow-hidden flex items-center justify-center border border-slate-200 ${
+              isPdf ? "h-[50vh] bg-slate-100" : "min-h-64 max-h-[50vh] bg-slate-950"
+            }`}
+          >
+            <EvidencePreview
               src={evidence.imageUrl}
+              evidence={evidence}
+              mode="preview"
               alt="Comprobante"
-              className="max-h-[50vh] w-auto max-w-full object-contain"
+              className={isPdf ? "w-full h-full" : "max-h-[50vh] w-auto max-w-full object-contain"}
             />
             <a
               href={evidence.imageUrl}
               target="_blank"
               rel="noopener noreferrer"
-              className="absolute bottom-3 right-3 bg-slate-900/80 hover:bg-slate-900 text-white text-xs px-3 py-1.5 rounded-lg flex items-center gap-1.5 backdrop-blur shadow transition"
+              className="z-10 absolute bottom-3 right-3 bg-slate-900/80 hover:bg-slate-900 text-white text-xs px-3 py-1.5 rounded-lg flex items-center gap-1.5 backdrop-blur shadow transition"
             >
               <ExternalLink className="w-3.5 h-3.5" />
-              Ver original
+              {isPdf ? "Abrir PDF" : "Ver original"}
             </a>
           </div>
 

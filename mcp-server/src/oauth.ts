@@ -14,6 +14,7 @@ interface RegisteredClientClaims {
   typ: "dcr_client";
   client_name: string;
   redirect_uris: string[];
+  scopes_version?: number;
 }
 
 interface AuthCodeClaims {
@@ -122,7 +123,9 @@ export function createOAuthRouter(config: ServerConfig, authorizer: UserAuthoriz
       authorization_servers: [config.baseUrl],
       scopes_supported: SUPPORTED_SCOPES,
       bearer_methods_supported: ["header"],
-      resource_name: "EODC Intelligence (EODC ERP - Solo Lectura)",
+      resource_name: config.enableSalesOrderWrite
+        ? "EODC Intelligence (EODC ERP - Lectura y Pedidos)"
+        : "EODC Intelligence (EODC ERP - Solo Lectura)",
     });
   };
   router.get("/.well-known/oauth-protected-resource", sendProtectedResourceMetadata);
@@ -172,6 +175,7 @@ export function createOAuthRouter(config: ServerConfig, authorizer: UserAuthoriz
         typ: "dcr_client",
         client_name: clientName,
         redirect_uris: redirectUris,
+        scopes_version: 2,
       } satisfies RegisteredClientClaims)
         .setProtectedHeader({ alg: "HS256" })
         .setIssuer(config.baseUrl)
@@ -237,8 +241,22 @@ export function createOAuthRouter(config: ServerConfig, authorizer: UserAuthoriz
     const requestedScopes = (params.scope || SUPPORTED_SCOPES.join(" "))
       .split(/\s+/)
       .filter((s) => (SUPPORTED_SCOPES as readonly string[]).includes(s));
+
+    // Legacy DCR clients (registered before erp:orders:write existed) keep sending
+    // cached "mcp:tools erp:read" on reauthorization; upgrade them when order writes are enabled.
+    const isLegacyDcrClient = payload.scopes_version !== 2;
+    const upgradedScopes = [...requestedScopes];
+    if (
+      isLegacyDcrClient &&
+      config.enableSalesOrderWrite &&
+      upgradedScopes.includes("mcp:tools") &&
+      !upgradedScopes.includes("erp:orders:write")
+    ) {
+      upgradedScopes.push("erp:orders:write");
+    }
+
     const effectiveScope =
-      requestedScopes.length > 0 ? requestedScopes.join(" ") : SUPPORTED_SCOPES.join(" ");
+      upgradedScopes.length > 0 ? upgradedScopes.join(" ") : SUPPORTED_SCOPES.join(" ");
 
     return {
       clientName: String(payload.client_name || "MCP Client"),

@@ -5,6 +5,7 @@ import { after, before, describe, it } from "node:test";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import type { Firestore } from "firebase-admin/firestore";
+import { SignJWT } from "jose";
 import { createApp } from "../src/app.js";
 import type { ServerConfig } from "../src/config.js";
 import type { UserAuthorizer } from "../src/firebase.js";
@@ -455,5 +456,57 @@ describe("MCP Sales Orders Write Tools (Create & Edit Only)", () => {
     configRef.salesOrderWriteAllowedEmails = [];
 
     await client.close();
+  });
+
+  it("upgrades legacy DCR client requesting 'mcp:tools erp:read' to include 'erp:orders:write'", async () => {
+    const redirectUri = "https://chatgpt.com/connector_platform_oauth_redirect";
+    const signingKey = crypto
+      .createHash("sha256")
+      .update(configRef.oauthSigningSecret, "utf8")
+      .digest();
+    const legacyClientId = await new SignJWT({
+      typ: "dcr_client",
+      client_name: "ChatGPT",
+      redirect_uris: [redirectUri],
+    })
+      .setProtectedHeader({ alg: "HS256" })
+      .setIssuer(configRef.baseUrl)
+      .setIssuedAt()
+      .setExpirationTime("30d")
+      .sign(signingKey);
+
+    const codeVerifier = crypto.randomBytes(32).toString("base64url");
+    const codeChallenge = crypto.createHash("sha256").update(codeVerifier).digest("base64url");
+
+    const authRes = await fetch(`${baseUrl}/oauth/authorize/callback`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        id_token: "valid-token",
+        client_id: legacyClientId,
+        redirect_uri: redirectUri,
+        response_type: "code",
+        code_challenge: codeChallenge,
+        code_challenge_method: "S256",
+        scope: "mcp:tools erp:read",
+      }),
+    });
+    const { redirect_to } = (await authRes.json()) as { redirect_to: string };
+    const code = new URL(redirect_to).searchParams.get("code")!;
+
+    const tokenRes = await fetch(`${baseUrl}/oauth/token`, {
+      method: "POST",
+      headers: { "Content-Type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({
+        grant_type: "authorization_code",
+        code,
+        client_id: legacyClientId,
+        redirect_uri: redirectUri,
+        code_verifier: codeVerifier,
+      }),
+    });
+    const tokenJson = (await tokenRes.json()) as { scope: string; access_token: string };
+    assert.match(tokenJson.scope, /erp:orders:write/);
+    assert.ok(tokenJson.access_token);
   });
 });

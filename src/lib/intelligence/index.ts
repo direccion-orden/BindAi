@@ -122,3 +122,26 @@ export {
   type ProviderPayableDetailData,
   type ProviderPayableGroup,
 } from "./accountsPayable";
+
+export {
+  EDITABLE_ORDER_STATUSES,
+  createSalesOrder,
+  getSalesOrder,
+  searchOrderCatalog,
+  updateSalesOrder,
+  type CreateSalesOrderInput,
+  type OrderActor,
+  type OrderCatalogClientRow,
+  type OrderCatalogLocationRow,
+  type OrderCatalogProductRow,
+  type OrderCatalogProjectRow,
+  type OrderCatalogScope,
+  type OrderCatalogWarehouseRow,
+  type OrderLineInput,
+  type SalesOrderDetailData,
+  type SalesOrderMutationData,
+  type SearchOrderCatalogData,
+  type SearchOrderCatalogOptions,
+  type SerializedOrderItem,
+  type UpdateSalesOrderInput,
+} from "./salesOrders";

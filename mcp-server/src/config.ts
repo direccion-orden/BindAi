@@ -4,6 +4,9 @@ export interface ServerConfig {
   oauthSigningSecret: string;
   allowedEmailDomain: string;
   allowedCompanyIds: string[];
+  enableSalesOrderWrite: boolean;
+  salesOrderWriteAllowedEmails: string[];
+  salesOrderWriteAllowedRoles: string[];
   firebaseProjectId?: string;
   firebaseClientEmail?: string;
   firebasePrivateKey?: string;
@@ -40,6 +43,19 @@ export function loadConfig(): ServerConfig {
     .map((s) => s.trim())
     .filter(Boolean);
 
+  const rawWriteToggle = cleanEnv(process.env.MCP_ENABLE_SALES_ORDER_WRITE).toLowerCase();
+  const enableSalesOrderWrite = rawWriteToggle !== "false" && rawWriteToggle !== "0";
+
+  const salesOrderWriteAllowedEmails = cleanEnv(process.env.MCP_ORDER_WRITE_ALLOWED_EMAILS)
+    .split(",")
+    .map((s) => s.trim().toLowerCase())
+    .filter(Boolean);
+
+  const salesOrderWriteAllowedRoles = cleanEnv(process.env.MCP_ORDER_WRITE_ALLOWED_ROLES)
+    .split(",")
+    .map((s) => s.trim().toLowerCase())
+    .filter(Boolean);
+
   const firebaseProjectId = cleanEnv(process.env.FIREBASE_PROJECT_ID) || undefined;
   const firebaseWebProjectId =
     cleanEnv(process.env.FIREBASE_WEB_PROJECT_ID) || firebaseProjectId || "";
@@ -51,6 +67,9 @@ export function loadConfig(): ServerConfig {
       oauthSigningSecret || "dev-only-eodc-intelligence-secret-change-in-production-0001",
     allowedEmailDomain: (cleanEnv(process.env.ALLOWED_EMAIL_DOMAIN) || "ordendelascosas.com").toLowerCase(),
     allowedCompanyIds,
+    enableSalesOrderWrite,
+    salesOrderWriteAllowedEmails,
+    salesOrderWriteAllowedRoles,
     firebaseProjectId,
     firebaseClientEmail: cleanEnv(process.env.FIREBASE_CLIENT_EMAIL) || undefined,
     firebasePrivateKey: process.env.FIREBASE_PRIVATE_KEY

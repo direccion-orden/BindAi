@@ -3,6 +3,7 @@ import type { AuthInfo } from "@modelcontextprotocol/sdk/server/auth/types.js";
 import type { Firestore } from "firebase-admin/firestore";
 import { z } from "zod";
 import {
+  createSalesOrder,
   getAccountsPayableSummary,
   getAccountsReceivableSummary,
   getClientReceivableDetail,
@@ -10,12 +11,17 @@ import {
   getProviderPayableDetail,
   getRealCashFlow,
   getSalesBreakdown,
+  getSalesOrder,
   getSalesSummary,
   listExpensesAndCosts,
   listSalesDocuments,
+  searchOrderCatalog,
+  updateSalesOrder,
   type IntelligenceResult,
   type PeriodFilter,
 } from "../../src/lib/intelligence/index.js";
+import type { ServerConfig } from "./config.js";
+import type { UserAuthorizer } from "./firebase.js";
 import { logEvent } from "./logger.js";
 
 const READ_ONLY_ANNOTATIONS = {
@@ -24,6 +30,33 @@ const READ_ONLY_ANNOTATIONS = {
   idempotentHint: true,
   openWorldHint: false,
 } as const;
+
+const ORDER_WRITE_ANNOTATIONS = {
+  readOnlyHint: false,
+  destructiveHint: false,
+  idempotentHint: false,
+  openWorldHint: false,
+} as const;
+
+const OrderLineInputSchema = z.object({
+  productId: z.string().optional().describe("ID del producto obtenido vía search_order_catalog."),
+  variantId: z.string().optional().describe("ID de la variante obtenido vía search_order_catalog."),
+  sku: z.string().optional().describe("SKU exacto de la variante si no se envía variantId."),
+  quantity: z.number().positive().describe("Cantidad solicitada (> 0)."),
+  unitPrice: z
+    .number()
+    .min(0)
+    .optional()
+    .describe("Precio unitario sin IVA (opcional; por defecto usa el precio de catálogo)."),
+  discountPercentage: z
+    .number()
+    .min(0)
+    .max(100)
+    .optional()
+    .describe("Porcentaje de descuento manual en la partida (0-100)."),
+  comment: z.string().max(500).optional().describe("Nota o comentario de la partida."),
+  description: z.string().max(1000).optional().describe("Descripción adicional (útil para servicios)."),
+});
 
 const PeriodFilterSchema = z
   .object({
@@ -87,11 +120,84 @@ function toToolResponse<T>(result: IntelligenceResult<T>) {
   };
 }
 
-export function createEodcMcpServer(db: Firestore): McpServer {
+export interface McpServerOptions {
+  config?: ServerConfig;
+  authorizer?: UserAuthorizer;
+}
+
+export function createEodcMcpServer(db: Firestore, options: McpServerOptions = {}): McpServer {
   const server = new McpServer({
     name: "eodc-intelligence-mcp",
-    version: "1.0.0",
+    version: "1.1.0",
   });
+
+  const assertOrderWriteAuthorized = async (
+    ctx: { companyId: string; uid: string; email: string },
+    authInfo: AuthInfo | undefined
+  ) => {
+    if (options.config && !options.config.enableSalesOrderWrite) {
+      throw new Error("La creación y edición de pedidos vía MCP está deshabilitada.");
+    }
+    const scopes = Array.isArray(authInfo?.scopes) ? authInfo.scopes : [];
+    if (!scopes.includes("erp:orders:write")) {
+      throw new Error(
+        "El token actual no incluye el permiso 'erp:orders:write'. Reconecta o reautoriza el conector MCP en ChatGPT."
+      );
+    }
+
+    let currentRole: string | undefined;
+    let currentEmail = ctx.email.toLowerCase();
+    if (options.authorizer) {
+      const profile = await options.authorizer.revalidateUid(ctx.uid);
+      currentEmail = profile.email.toLowerCase();
+      currentRole = profile.role?.trim().toLowerCase();
+    }
+
+    const allowedEmails = options.config?.salesOrderWriteAllowedEmails || [];
+    if (allowedEmails.length > 0 && !allowedEmails.includes(currentEmail)) {
+      throw new Error("Tu usuario no tiene permisos para crear o editar pedidos desde el MCP.");
+    }
+
+    const allowedRoles = options.config?.salesOrderWriteAllowedRoles || [];
+    if (allowedRoles.length > 0 && (!currentRole || !allowedRoles.includes(currentRole))) {
+      throw new Error("Tu rol en el ERP no tiene permisos para crear o editar pedidos desde el MCP.");
+    }
+  };
+
+  const withOrderWriteAudit = async <T>(
+    toolName: string,
+    payload: unknown,
+    authInfo: AuthInfo | undefined,
+    runner: (ctx: { companyId: string; uid: string; email: string }) => Promise<IntelligenceResult<T>>
+  ) => {
+    const start = Date.now();
+    const ctx = extractAuthContext(authInfo);
+    try {
+      await assertOrderWriteAuthorized(ctx, authInfo);
+      const result = await runner(ctx);
+      logEvent("INFO", "mcp_write_tool_call", {
+        tool: toolName,
+        uid: ctx.uid,
+        email: ctx.email,
+        companyId: ctx.companyId,
+        payload,
+        durationMs: Date.now() - start,
+        status: "ok",
+      });
+      return toToolResponse(result);
+    } catch (err) {
+      logEvent("ERROR", "mcp_write_tool_error", {
+        tool: toolName,
+        uid: ctx.uid,
+        email: ctx.email,
+        companyId: ctx.companyId,
+        payload,
+        durationMs: Date.now() - start,
+        error: err instanceof Error ? err.message : String(err),
+      });
+      throw err;
+    }
+  };
 
   const withAudit = async <T>(
     toolName: string,
@@ -435,6 +541,127 @@ export function createEodcMcpServer(db: Firestore): McpServer {
     async (args, extra) =>
       withAudit("get_provider_payable_detail", args, extra.authInfo, ({ companyId }) =>
         getProviderPayableDetail(db, companyId, args)
+      )
+  );
+
+  // 11. search_order_catalog (solo lectura para resolver IDs reales antes de crear/editar pedidos)
+  server.registerTool(
+    "search_order_catalog",
+    {
+      title: "Buscar Catálogo para Pedidos (Clientes, Productos, Sucursales, Almacenes)",
+      description:
+        "Busca clientes, productos/variantes con precio y SKU, sucursales, almacenes y proyectos reales del ERP para poder crear o editar pedidos sin inventar IDs.",
+      inputSchema: {
+        entityType: z
+          .enum(["all", "clients", "products", "locations", "warehouses", "projects"])
+          .optional()
+          .describe("Tipo de catálogo a consultar (por defecto all)."),
+        query: z.string().optional().describe("Texto de búsqueda por nombre, RFC, SKU, folio o ID."),
+        clientId: z.string().optional().describe("Filtra proyectos por cliente específico."),
+        limit: z.number().int().min(1).max(50).optional().describe("Máximo de resultados por catálogo (defecto 15)."),
+      },
+      annotations: READ_ONLY_ANNOTATIONS,
+    },
+    async (args, extra) =>
+      withAudit("search_order_catalog", args, extra.authInfo, ({ companyId }) =>
+        searchOrderCatalog(db, companyId, args)
+      )
+  );
+
+  // 12. get_sales_order
+  server.registerTool(
+    "get_sales_order",
+    {
+      title: "Detalle de Pedido de Venta",
+      description:
+        "Consulta un pedido de venta completo por orderId o folio (ej. PED-00123), incluyendo partidas, totales, estatus, documentos relacionados y si es editable.",
+      inputSchema: {
+        orderId: z.string().optional().describe("ID interno del pedido."),
+        orderNumber: z.string().optional().describe("Folio del pedido (ej. PED-00123 o 123)."),
+      },
+      annotations: READ_ONLY_ANNOTATIONS,
+    },
+    async (args, extra) =>
+      withAudit("get_sales_order", args, extra.authInfo, ({ companyId }) =>
+        getSalesOrder(db, companyId, args)
+      )
+  );
+
+  // 13. create_sales_order (escritura acotada a ventas/pedidos)
+  server.registerTool(
+    "create_sales_order",
+    {
+      title: "Crear Pedido de Venta",
+      description:
+        "Crea un nuevo pedido de venta en estatus 'por_surtir' con folio consecutivo PED-XXXXX y cálculo de descuentos e IVA en servidor. Requiere usar IDs reales obtenidos con search_order_catalog.",
+      inputSchema: {
+        clientId: z.string().min(1).describe("ID del cliente (obligatorio)."),
+        locationId: z.string().optional().describe("ID de la sucursal."),
+        locationName: z.string().optional().describe("Nombre de la sucursal si no se conoce el ID."),
+        warehouseId: z.string().optional().describe("ID del almacén (si se omite, intenta inferir el de la sucursal)."),
+        warehouseName: z.string().optional().describe("Nombre del almacén."),
+        projectId: z.string().optional().describe("ID de proyecto existente asociado al pedido."),
+        orderDate: z
+          .string()
+          .regex(/^\d{4}-\d{2}-\d{2}$/)
+          .optional()
+          .describe("Fecha del pedido YYYY-MM-DD (por defecto hoy America/Mexico_City)."),
+        items: z.array(OrderLineInputSchema).min(1).describe("Lista de productos/servicios del pedido."),
+        promoCode: z.string().optional().describe("Código promocional vigente opcional."),
+        globalDiscountType: z
+          .enum(["none", "percentage", "fixed_amount"])
+          .optional()
+          .describe("Tipo de descuento global manual."),
+        globalDiscountValue: z.number().min(0).optional().describe("Valor del descuento global manual."),
+        notes: z.string().max(2000).optional().describe("Notas internas u observaciones del pedido."),
+        idempotencyKey: z
+          .string()
+          .max(120)
+          .optional()
+          .describe("Clave única opcional para evitar duplicados si se reintenta la operación."),
+      },
+      annotations: ORDER_WRITE_ANNOTATIONS,
+    },
+    async (args, extra) =>
+      withOrderWriteAudit("create_sales_order", args, extra.authInfo, (ctx) =>
+        createSalesOrder(db, ctx.companyId, args, { uid: ctx.uid, email: ctx.email })
+      )
+  );
+
+  // 14. update_sales_order (escritura acotada a pedidos editables)
+  server.registerTool(
+    "update_sales_order",
+    {
+      title: "Editar Pedido de Venta",
+      description:
+        "Edita partidas, cliente, sucursal/almacén, proyecto, fecha, descuentos o notas de un pedido existente ÚNICAMENTE si está en estatus 'por_surtir' o 'pagado' y sin remisiones ni facturas vinculadas. Recalcula totales e IVA en servidor.",
+      inputSchema: {
+        orderId: z.string().optional().describe("ID interno del pedido a editar."),
+        orderNumber: z.string().optional().describe("Folio del pedido a editar (ej. PED-00123)."),
+        clientId: z.string().optional().describe("Nuevo ID de cliente."),
+        locationId: z.string().optional().describe("Nuevo ID de sucursal."),
+        warehouseId: z.string().optional().describe("Nuevo ID de almacén."),
+        projectId: z.string().nullable().optional().describe("Nuevo ID de proyecto (o null para quitarlo)."),
+        orderDate: z
+          .string()
+          .regex(/^\d{4}-\d{2}-\d{2}$/)
+          .optional()
+          .describe("Nueva fecha YYYY-MM-DD."),
+        items: z
+          .array(OrderLineInputSchema)
+          .min(1)
+          .optional()
+          .describe("Lista completa de partidas actualizada (reemplaza las partidas anteriores del pedido)."),
+        promoCode: z.string().nullable().optional().describe("Código promocional (o null para quitarlo)."),
+        globalDiscountType: z.enum(["none", "percentage", "fixed_amount"]).optional(),
+        globalDiscountValue: z.number().min(0).optional(),
+        notes: z.string().max(2000).nullable().optional().describe("Notas actualizadas del pedido."),
+      },
+      annotations: ORDER_WRITE_ANNOTATIONS,
+    },
+    async (args, extra) =>
+      withOrderWriteAudit("update_sales_order", args, extra.authInfo, (ctx) =>
+        updateSalesOrder(db, ctx.companyId, args, { uid: ctx.uid, email: ctx.email })
       )
   );
 

@@ -56,7 +56,8 @@ export function createApp(deps: AppDependencies): Express {
     res.json({
       status: "ok",
       service: "eodc-intelligence-mcp",
-      readOnly: true,
+      readOnly: !config.enableSalesOrderWrite,
+      writableModules: config.enableSalesOrderWrite ? ["ventas.pedidos"] : [],
       timestamp: new Date().toISOString(),
     });
   };
@@ -79,7 +80,7 @@ export function createApp(deps: AppDependencies): Express {
   });
 
   app.post("/mcp", bearerAuth, mcpLimiter, async (req: AuthenticatedMcpRequest, res: Response) => {
-    const server = createEodcMcpServer(db);
+    const server = createEodcMcpServer(db, { config, authorizer });
     const transport = new StreamableHTTPServerTransport({
       sessionIdGenerator: undefined, // Stateless mode for Cloud Run multi-instance scaling
     });

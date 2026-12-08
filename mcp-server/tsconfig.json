@@ -11,5 +11,11 @@
     "noEmit": true,
     "types": ["node"]
   },
-  "include": ["src/**/*.ts", "tests/**/*.ts", "../src/lib/intelligence/**/*.ts"]
+  "include": [
+    "src/**/*.ts",
+    "tests/**/*.ts",
+    "../src/lib/intelligence/**/*.ts",
+    "../src/lib/utils/discountEngine.ts",
+    "../src/lib/utils/clientNumber.ts"
+  ]
 }

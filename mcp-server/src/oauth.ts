@@ -8,7 +8,7 @@ import type { AuthorizedUserProfile, UserAuthorizer } from "./firebase.js";
 import { logEvent } from "./logger.js";
 import { createRateLimiter } from "./rateLimit.js";
 
-const SUPPORTED_SCOPES = ["mcp:tools", "erp:read"] as const;
+const SUPPORTED_SCOPES = ["mcp:tools", "erp:read", "erp:orders:write"] as const;
 
 interface RegisteredClientClaims {
   typ: "dcr_client";
@@ -302,12 +302,12 @@ export function createOAuthRouter(config: ServerConfig, authorizer: UserAuthoriz
 </head>
 <body>
   <div class="card">
-    <span class="badge">Solo Lectura • OAuth 2.1 PKCE</span>
+    <span class="badge">Lectura + Pedidos • OAuth 2.1 PKCE</span>
     <h1>Conectar EODC ERP con ${escapeHtml(clientName)}</h1>
-    <p>Inicia sesión con tu cuenta corporativa de Google para autorizar consultas financieras de solo lectura (Ventas, P&amp;L, Flujo, CxC y CxP).</p>
+    <p>Inicia sesión con tu cuenta corporativa de Google para autorizar consultas financieras (Ventas, P&amp;L, Flujo, CxC y CxP) y creación/edición de pedidos de venta.</p>
     <div class="box">
       <div><strong>Dominio autorizado:</strong> @${escapeHtml(config.allowedEmailDomain)}</div>
-      <div><strong>Alcance:</strong> ${escapeHtml(effectiveScope)} (sin permisos de escritura)</div>
+      <div><strong>Alcance:</strong> ${escapeHtml(effectiveScope)} (solo lectura global; escritura acotada a pedidos de venta)</div>
     </div>
     <button id="loginBtn" type="button">Iniciar sesión con Google (@${escapeHtml(config.allowedEmailDomain)})</button>
     <div id="errorBox" class="err"></div>

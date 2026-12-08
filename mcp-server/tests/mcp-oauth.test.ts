@@ -240,6 +240,9 @@ describe("EODC Intelligence MCP Server (OAuth 2.1 PKCE + 10 Streamable HTTP Tool
       oauthSigningSecret: "test-secret-0123456789abcdef0123456789abcdef",
       allowedEmailDomain: "ordendelascosas.com",
       allowedCompanyIds: [COMPANY_ID],
+      enableSalesOrderWrite: true,
+      salesOrderWriteAllowedEmails: [],
+      salesOrderWriteAllowedRoles: [],
       firebaseWeb: { apiKey: "fake", authDomain: "fake.firebaseapp.com", projectId: "fake" },
       accessTokenTtlSeconds: 3600,
       refreshTokenTtlSeconds: 86400,
@@ -429,9 +432,14 @@ describe("EODC Intelligence MCP Server (OAuth 2.1 PKCE + 10 Streamable HTTP Tool
     await client.connect(transport);
 
     const listed = await client.listTools();
-    assert.equal(listed.tools.length, 10);
+    assert.equal(listed.tools.length, 14);
+    const writeToolNames = new Set(["create_sales_order", "update_sales_order"]);
     for (const t of listed.tools) {
-      assert.equal(t.annotations?.readOnlyHint, true, `${t.name} must be readOnlyHint: true`);
+      if (writeToolNames.has(t.name)) {
+        assert.equal(t.annotations?.readOnlyHint, false, `${t.name} must be readOnlyHint: false`);
+      } else {
+        assert.equal(t.annotations?.readOnlyHint, true, `${t.name} must be readOnlyHint: true`);
+      }
     }
 
     const callJson = async (name: string, args: Record<string, unknown>) => {

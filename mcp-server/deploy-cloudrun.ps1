@@ -54,18 +54,18 @@ if (-not $existingRepo) {
 }
 
 $SaEmail = "${ServiceAccountName}@${ProjectId}.iam.gserviceaccount.com"
-Write-Host "==> Verificando Service Account solo lectura ($SaEmail)..." -ForegroundColor Cyan
+Write-Host "==> Verificando Service Account ($SaEmail)..." -ForegroundColor Cyan
 $existingSa = (gcloud iam service-accounts list --project=$ProjectId --filter="email:$SaEmail" --format="value(email)")
 if (-not $existingSa) {
   gcloud iam service-accounts create $ServiceAccountName `
-    --display-name="EODC Intelligence MCP (Firestore & Auth Read-Only)" `
+    --display-name="EODC Intelligence MCP (Firestore Read/Write Orders & Auth Viewer)" `
     --project=$ProjectId
 }
 
-Write-Host "==> Asignando roles de solo lectura (datastore.viewer + firebaseauth.viewer)..." -ForegroundColor Cyan
+Write-Host "==> Asignando roles (datastore.user + firebaseauth.viewer)..." -ForegroundColor Cyan
 gcloud projects add-iam-policy-binding $ProjectId `
   --member="serviceAccount:$SaEmail" `
-  --role="roles/datastore.viewer" `
+  --role="roles/datastore.user" `
   --condition=None | Out-Null
 
 gcloud projects add-iam-policy-binding $ProjectId `
@@ -136,8 +136,9 @@ node -e "
   const mcp = await fetch(base + '/mcp', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
   if (health.status !== 'ok') throw new Error('Health check failed');
   if (mcp.status !== 401) throw new Error('Expected 401 on unauthenticated /mcp, got ' + mcp.status);
-  console.log('Health:', health.status, '| ReadOnly:', health.readOnly);
+  console.log('Health:', health.status, '| ReadOnly:', health.readOnly, '| Writable:', JSON.stringify(health.writableModules || []));
   console.log('Resource:', prm.resource);
+  console.log('Scopes:', JSON.stringify(asMeta.scopes_supported || []));
   console.log('Auth Endpoint:', asMeta.authorization_endpoint);
   console.log('Unauth /mcp status:', mcp.status, '| WWW-Authenticate present:', Boolean(mcp.headers.get('www-authenticate')));
 })().catch((e) => { console.error(e); process.exit(1); });

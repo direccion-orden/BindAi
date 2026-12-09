@@ -86,9 +86,41 @@ export function createApp(deps: AppDependencies): Express {
   });
 
   app.post("/mcp", bearerAuth, mcpLimiter, async (req: AuthenticatedMcpRequest, res: Response) => {
+    const rawBody = req.body as
+      | { method?: unknown; params?: { name?: unknown } }
+      | Array<{ method?: unknown }>
+      | undefined;
+    const rpcMethods = Array.isArray(rawBody)
+      ? rawBody.map((item) => String(item?.method || "unknown"))
+      : [String(rawBody?.method || "unknown")];
+    const toolName =
+      !Array.isArray(rawBody) && rawBody?.params?.name
+        ? String(rawBody.params.name)
+        : undefined;
+
+    logEvent("INFO", "mcp_http_request", {
+      methods: rpcMethods,
+      ...(toolName ? { toolName } : {}),
+      uid: req.auth?.extra?.uid,
+      email: req.auth?.extra?.email,
+      scopes: req.auth?.scopes || [],
+      hasSessionHeader: Boolean(req.headers["mcp-session-id"]),
+      protocolVersion: req.headers["mcp-protocol-version"],
+      accept: req.headers.accept,
+    });
+
     const server = createEodcMcpServer(db, { config, authorizer, storage });
     const transport = new StreamableHTTPServerTransport({
       sessionIdGenerator: undefined, // Stateless mode for Cloud Run multi-instance scaling
+    });
+
+    res.on("finish", () => {
+      logEvent("INFO", "mcp_http_response", {
+        methods: rpcMethods,
+        ...(toolName ? { toolName } : {}),
+        statusCode: res.statusCode,
+        uid: req.auth?.extra?.uid,
+      });
     });
 
     res.on("close", () => {
@@ -101,6 +133,7 @@ export function createApp(deps: AppDependencies): Express {
       await transport.handleRequest(req, res, req.body);
     } catch (err) {
       logEvent("ERROR", "mcp_transport_error", {
+        methods: rpcMethods,
         error: err instanceof Error ? err.message : String(err),
       });
       if (!res.headersSent) {
@@ -117,7 +150,11 @@ export function createApp(deps: AppDependencies): Express {
   });
 
   // Stateless Streamable HTTP does not keep long-lived GET SSE streams or sessions
-  const methodNotAllowed = (_req: Request, res: Response) => {
+  const methodNotAllowed = (req: Request, res: Response) => {
+    logEvent("INFO", "mcp_http_method_not_allowed", {
+      method: req.method,
+      accept: req.headers.accept,
+    });
     res.status(405).json({
       jsonrpc: "2.0",
       error: {

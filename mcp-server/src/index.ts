@@ -4,9 +4,9 @@ import { createFirebaseUserAuthorizer, initFirebaseAdmin } from "./firebase.js";
 import { logEvent } from "./logger.js";
 
 const config = loadConfig();
-const { auth, db } = initFirebaseAdmin(config);
+const { auth, db, storage } = initFirebaseAdmin(config);
 const authorizer = createFirebaseUserAuthorizer(auth, db, config);
-const app = createApp({ config, db, authorizer });
+const app = createApp({ config, db, storage, authorizer });
 
 const server = app.listen(config.port, "0.0.0.0", () => {
   logEvent("INFO", "mcp_server_started", {

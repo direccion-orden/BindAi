@@ -243,6 +243,9 @@ describe("EODC Intelligence MCP Server (OAuth 2.1 PKCE + 10 Streamable HTTP Tool
       enableSalesOrderWrite: true,
       salesOrderWriteAllowedEmails: [],
       salesOrderWriteAllowedRoles: [],
+      enablePaymentEvidenceWrite: true,
+      paymentEvidenceWriteAllowedEmails: [],
+      firebaseStorageBucket: "test-bucket.firebasestorage.app",
       firebaseWeb: { apiKey: "fake", authDomain: "fake.firebaseapp.com", projectId: "fake" },
       accessTokenTtlSeconds: 3600,
       refreshTokenTtlSeconds: 86400,
@@ -432,8 +435,12 @@ describe("EODC Intelligence MCP Server (OAuth 2.1 PKCE + 10 Streamable HTTP Tool
     await client.connect(transport);
 
     const listed = await client.listTools();
-    assert.equal(listed.tools.length, 14);
-    const writeToolNames = new Set(["create_sales_order", "update_sales_order"]);
+    assert.equal(listed.tools.length, 15);
+    const writeToolNames = new Set([
+      "create_sales_order",
+      "update_sales_order",
+      "create_payment_evidence",
+    ]);
     for (const t of listed.tools) {
       if (writeToolNames.has(t.name)) {
         assert.equal(t.annotations?.readOnlyHint, false, `${t.name} must be readOnlyHint: false`);

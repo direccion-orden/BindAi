@@ -310,6 +310,9 @@ describe("MCP Sales Orders Write Tools (Create & Edit Only)", () => {
       enableSalesOrderWrite: true,
       salesOrderWriteAllowedEmails: [],
       salesOrderWriteAllowedRoles: [],
+      enablePaymentEvidenceWrite: true,
+      paymentEvidenceWriteAllowedEmails: [],
+      firebaseStorageBucket: "test-bucket.firebasestorage.app",
       firebaseWeb: { apiKey: "fake", authDomain: "fake.firebaseapp.com", projectId: "fake" },
       accessTokenTtlSeconds: 3600,
       refreshTokenTtlSeconds: 86400,
@@ -507,6 +510,7 @@ describe("MCP Sales Orders Write Tools (Create & Edit Only)", () => {
     });
     const tokenJson = (await tokenRes.json()) as { scope: string; access_token: string };
     assert.match(tokenJson.scope, /erp:orders:write/);
+    assert.match(tokenJson.scope, /erp:evidences:write/);
     assert.ok(tokenJson.access_token);
   });
 });

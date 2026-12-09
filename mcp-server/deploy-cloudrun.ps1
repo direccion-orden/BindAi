@@ -26,10 +26,15 @@ if (-not (Test-Path $EnvFile)) {
 $FirebaseWebApiKey = ""
 $FirebaseWebAuthDomain = ""
 $FirebaseWebProjectId = $ProjectId
+$FirebaseStorageBucket = ""
 Get-Content $EnvFile | ForEach-Object {
   if ($_ -match "^NEXT_PUBLIC_FIREBASE_API_KEY=(.+)$") { $FirebaseWebApiKey = $Matches[1].Trim() }
   if ($_ -match "^NEXT_PUBLIC_FIREBASE_AUTH_DOMAIN=(.+)$") { $FirebaseWebAuthDomain = $Matches[1].Trim() }
   if ($_ -match "^NEXT_PUBLIC_FIREBASE_PROJECT_ID=(.+)$") { $FirebaseWebProjectId = $Matches[1].Trim() }
+  if ($_ -match "^NEXT_PUBLIC_FIREBASE_STORAGE_BUCKET=(.+)$") { $FirebaseStorageBucket = $Matches[1].Trim() }
+}
+if (-not $FirebaseStorageBucket) {
+  $FirebaseStorageBucket = "${FirebaseWebProjectId}.firebasestorage.app"
 }
 if (-not $FirebaseWebApiKey -or -not $FirebaseWebAuthDomain) {
   throw "Faltan variables NEXT_PUBLIC_FIREBASE_API_KEY o NEXT_PUBLIC_FIREBASE_AUTH_DOMAIN en .env.production."
@@ -62,7 +67,7 @@ if (-not $existingSa) {
     --project=$ProjectId
 }
 
-Write-Host "==> Asignando roles (datastore.user + firebaseauth.viewer)..." -ForegroundColor Cyan
+Write-Host "==> Asignando roles (datastore.user + firebaseauth.viewer + storage.objectUser en bucket)..." -ForegroundColor Cyan
 gcloud projects add-iam-policy-binding $ProjectId `
   --member="serviceAccount:$SaEmail" `
   --role="roles/datastore.user" `
@@ -72,6 +77,11 @@ gcloud projects add-iam-policy-binding $ProjectId `
   --member="serviceAccount:$SaEmail" `
   --role="roles/firebaseauth.viewer" `
   --condition=None | Out-Null
+
+gcloud storage buckets add-iam-policy-binding "gs://$FirebaseStorageBucket" `
+  --member="serviceAccount:$SaEmail" `
+  --role="roles/storage.objectUser" `
+  --project=$ProjectId | Out-Null
 
 Write-Host "==> Verificando secreto OAuth ($SecretName) en Secret Manager..." -ForegroundColor Cyan
 $existingSecret = (gcloud secrets list --project=$ProjectId --filter="name.basename():$SecretName" --format="value(name)")
@@ -113,7 +123,7 @@ gcloud run deploy $ServiceName `
   --min-instances="0" `
   --max-instances="5" `
   --set-secrets="OAUTH_SIGNING_SECRET=${SecretName}:latest" `
-  --set-env-vars="NODE_ENV=production,ALLOWED_EMAIL_DOMAIN=ordendelascosas.com,FIREBASE_PROJECT_ID=$ProjectId,FIREBASE_WEB_PROJECT_ID=$FirebaseWebProjectId,FIREBASE_WEB_API_KEY=$FirebaseWebApiKey,FIREBASE_WEB_AUTH_DOMAIN=$FirebaseWebAuthDomain"
+  --set-env-vars="NODE_ENV=production,ALLOWED_EMAIL_DOMAIN=ordendelascosas.com,FIREBASE_PROJECT_ID=$ProjectId,FIREBASE_STORAGE_BUCKET=$FirebaseStorageBucket,FIREBASE_WEB_PROJECT_ID=$FirebaseWebProjectId,FIREBASE_WEB_API_KEY=$FirebaseWebApiKey,FIREBASE_WEB_AUTH_DOMAIN=$FirebaseWebAuthDomain"
 
 $ServiceUrl = (gcloud run services describe $ServiceName --project=$ProjectId --region=$Region --format="value(status.url)").Trim()
 if (-not $ServiceUrl) {

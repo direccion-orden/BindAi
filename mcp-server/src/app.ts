@@ -2,6 +2,7 @@ import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/
 import cors from "cors";
 import express, { type Express, type Request, type Response } from "express";
 import type { Firestore } from "firebase-admin/firestore";
+import type { EvidenceStorageLike } from "../../src/lib/intelligence/index.js";
 import type { ServerConfig } from "./config.js";
 import type { UserAuthorizer } from "./firebase.js";
 import { logEvent } from "./logger.js";
@@ -16,11 +17,12 @@ import { createEodcMcpServer } from "./tools.js";
 export interface AppDependencies {
   config: ServerConfig;
   db: Firestore;
+  storage?: EvidenceStorageLike;
   authorizer: UserAuthorizer;
 }
 
 export function createApp(deps: AppDependencies): Express {
-  const { config, db, authorizer } = deps;
+  const { config, db, storage, authorizer } = deps;
   const app = express();
 
   app.set("trust proxy", 1);
@@ -53,11 +55,15 @@ export function createApp(deps: AppDependencies): Express {
 
   // Healthcheck (/health is not reserved by Cloud Run GFE; keep /healthz for local probes)
   const sendHealth = (_req: Request, res: Response) => {
+    const writableModules = [
+      ...(config.enableSalesOrderWrite ? ["ventas.pedidos"] : []),
+      ...(config.enablePaymentEvidenceWrite ? ["ventas.evidencias_pago"] : []),
+    ];
     res.json({
       status: "ok",
       service: "eodc-intelligence-mcp",
-      readOnly: !config.enableSalesOrderWrite,
-      writableModules: config.enableSalesOrderWrite ? ["ventas.pedidos"] : [],
+      readOnly: writableModules.length === 0,
+      writableModules,
       timestamp: new Date().toISOString(),
     });
   };
@@ -80,7 +86,7 @@ export function createApp(deps: AppDependencies): Express {
   });
 
   app.post("/mcp", bearerAuth, mcpLimiter, async (req: AuthenticatedMcpRequest, res: Response) => {
-    const server = createEodcMcpServer(db, { config, authorizer });
+    const server = createEodcMcpServer(db, { config, authorizer, storage });
     const transport = new StreamableHTTPServerTransport({
       sessionIdGenerator: undefined, // Stateless mode for Cloud Run multi-instance scaling
     });

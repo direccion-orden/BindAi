@@ -1,6 +1,7 @@
 import admin from "firebase-admin";
 import type { Auth } from "firebase-admin/auth";
 import type { Firestore } from "firebase-admin/firestore";
+import type { Storage } from "firebase-admin/storage";
 import type { ServerConfig } from "./config.js";
 import { logEvent } from "./logger.js";
 
@@ -16,8 +17,15 @@ export interface UserAuthorizer {
   revalidateUid(uid: string): Promise<AuthorizedUserProfile>;
 }
 
-export function initFirebaseAdmin(config: ServerConfig): { auth: Auth; db: Firestore } {
+export function initFirebaseAdmin(config: ServerConfig): {
+  auth: Auth;
+  db: Firestore;
+  storage: Storage;
+} {
   if (!admin.apps.length) {
+    const bucketOption = config.firebaseStorageBucket
+      ? { storageBucket: config.firebaseStorageBucket }
+      : {};
     if (config.firebaseProjectId && config.firebaseClientEmail && config.firebasePrivateKey) {
       admin.initializeApp({
         credential: admin.credential.cert({
@@ -25,18 +33,22 @@ export function initFirebaseAdmin(config: ServerConfig): { auth: Auth; db: Fires
           clientEmail: config.firebaseClientEmail,
           privateKey: config.firebasePrivateKey,
         }),
+        ...bucketOption,
       });
       logEvent("INFO", "firebase_admin_initialized", {
         mode: "service_account",
         projectId: config.firebaseProjectId,
+        storageBucket: config.firebaseStorageBucket || "default",
       });
     } else {
-      admin.initializeApp(
-        config.firebaseProjectId ? { projectId: config.firebaseProjectId } : undefined
-      );
+      admin.initializeApp({
+        ...(config.firebaseProjectId ? { projectId: config.firebaseProjectId } : {}),
+        ...bucketOption,
+      });
       logEvent("INFO", "firebase_admin_initialized", {
         mode: "application_default_credentials",
         projectId: config.firebaseProjectId || "auto",
+        storageBucket: config.firebaseStorageBucket || "default",
       });
     }
   }
@@ -44,6 +56,7 @@ export function initFirebaseAdmin(config: ServerConfig): { auth: Auth; db: Fires
   return {
     auth: admin.auth(),
     db: admin.firestore(),
+    storage: admin.storage(),
   };
 }
 

@@ -8,7 +8,12 @@ import type { AuthorizedUserProfile, UserAuthorizer } from "./firebase.js";
 import { logEvent } from "./logger.js";
 import { createRateLimiter } from "./rateLimit.js";
 
-const SUPPORTED_SCOPES = ["mcp:tools", "erp:read", "erp:orders:write"] as const;
+const SUPPORTED_SCOPES = [
+  "mcp:tools",
+  "erp:read",
+  "erp:orders:write",
+  "erp:evidences:write",
+] as const;
 
 interface RegisteredClientClaims {
   typ: "dcr_client";
@@ -123,9 +128,10 @@ export function createOAuthRouter(config: ServerConfig, authorizer: UserAuthoriz
       authorization_servers: [config.baseUrl],
       scopes_supported: SUPPORTED_SCOPES,
       bearer_methods_supported: ["header"],
-      resource_name: config.enableSalesOrderWrite
-        ? "EODC Intelligence (EODC ERP - Lectura y Pedidos)"
-        : "EODC Intelligence (EODC ERP - Solo Lectura)",
+      resource_name:
+        config.enableSalesOrderWrite || config.enablePaymentEvidenceWrite
+          ? "EODC Intelligence (EODC ERP - Lectura, Pedidos y Evidencias)"
+          : "EODC Intelligence (EODC ERP - Solo Lectura)",
     });
   };
   router.get("/.well-known/oauth-protected-resource", sendProtectedResourceMetadata);
@@ -175,7 +181,7 @@ export function createOAuthRouter(config: ServerConfig, authorizer: UserAuthoriz
         typ: "dcr_client",
         client_name: clientName,
         redirect_uris: redirectUris,
-        scopes_version: 2,
+        scopes_version: 3,
       } satisfies RegisteredClientClaims)
         .setProtectedHeader({ alg: "HS256" })
         .setIssuer(config.baseUrl)
@@ -242,17 +248,20 @@ export function createOAuthRouter(config: ServerConfig, authorizer: UserAuthoriz
       .split(/\s+/)
       .filter((s) => (SUPPORTED_SCOPES as readonly string[]).includes(s));
 
-    // Legacy DCR clients (registered before erp:orders:write existed) keep sending
-    // cached "mcp:tools erp:read" on reauthorization; upgrade them when order writes are enabled.
-    const isLegacyDcrClient = payload.scopes_version !== 2;
+    // Legacy DCR clients (registered before newer write scopes existed) keep sending
+    // cached scopes on reauthorization; upgrade them for enabled write modules.
+    const clientScopesVersion = Number(payload.scopes_version) || 1;
     const upgradedScopes = [...requestedScopes];
-    if (
-      isLegacyDcrClient &&
-      config.enableSalesOrderWrite &&
-      upgradedScopes.includes("mcp:tools") &&
-      !upgradedScopes.includes("erp:orders:write")
-    ) {
-      upgradedScopes.push("erp:orders:write");
+    if (clientScopesVersion < 3 && upgradedScopes.includes("mcp:tools")) {
+      if (config.enableSalesOrderWrite && !upgradedScopes.includes("erp:orders:write")) {
+        upgradedScopes.push("erp:orders:write");
+      }
+      if (
+        config.enablePaymentEvidenceWrite &&
+        !upgradedScopes.includes("erp:evidences:write")
+      ) {
+        upgradedScopes.push("erp:evidences:write");
+      }
     }
 
     const effectiveScope =
@@ -320,12 +329,12 @@ export function createOAuthRouter(config: ServerConfig, authorizer: UserAuthoriz
 </head>
 <body>
   <div class="card">
-    <span class="badge">Lectura + Pedidos • OAuth 2.1 PKCE</span>
+    <span class="badge">Lectura + Pedidos y Evidencias • OAuth 2.1 PKCE</span>
     <h1>Conectar EODC ERP con ${escapeHtml(clientName)}</h1>
-    <p>Inicia sesión con tu cuenta corporativa de Google para autorizar consultas financieras (Ventas, P&amp;L, Flujo, CxC y CxP) y creación/edición de pedidos de venta.</p>
+    <p>Inicia sesión con tu cuenta corporativa de Google para autorizar consultas financieras (Ventas, P&amp;L, Flujo, CxC y CxP), creación/edición de pedidos y carga de evidencias de pago.</p>
     <div class="box">
       <div><strong>Dominio autorizado:</strong> @${escapeHtml(config.allowedEmailDomain)}</div>
-      <div><strong>Alcance:</strong> ${escapeHtml(effectiveScope)} (solo lectura global; escritura acotada a pedidos de venta)</div>
+      <div><strong>Alcance:</strong> ${escapeHtml(effectiveScope)} (lectura global; escritura acotada a pedidos y evidencias)</div>
     </div>
     <button id="loginBtn" type="button">Iniciar sesión con Google (@${escapeHtml(config.allowedEmailDomain)})</button>
     <div id="errorBox" class="err"></div>

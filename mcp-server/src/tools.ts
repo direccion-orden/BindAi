@@ -3,6 +3,7 @@ import type { AuthInfo } from "@modelcontextprotocol/sdk/server/auth/types.js";
 import type { Firestore } from "firebase-admin/firestore";
 import { z } from "zod";
 import {
+  createPaymentEvidence,
   createSalesOrder,
   getAccountsPayableSummary,
   getAccountsReceivableSummary,
@@ -17,6 +18,7 @@ import {
   listSalesDocuments,
   searchOrderCatalog,
   updateSalesOrder,
+  type EvidenceStorageLike,
   type IntelligenceResult,
   type PeriodFilter,
 } from "../../src/lib/intelligence/index.js";
@@ -37,6 +39,15 @@ const ORDER_WRITE_ANNOTATIONS = {
   idempotentHint: false,
   openWorldHint: false,
 } as const;
+
+const OpenAIUploadedFileSchema = z
+  .object({
+    download_url: z.string().describe("URL temporal HTTPS inyectada por ChatGPT para descargar el archivo."),
+    file_id: z.string().describe("Identificador del archivo en ChatGPT."),
+    mime_type: z.string().optional().describe("Tipo MIME reportado (ej. image/jpeg, application/pdf)."),
+    file_name: z.string().optional().describe("Nombre original del archivo."),
+  })
+  .strict();
 
 const OrderLineInputSchema = z.object({
   productId: z.string().optional().describe("ID del producto obtenido vía search_order_catalog."),
@@ -123,25 +134,35 @@ function toToolResponse<T>(result: IntelligenceResult<T>) {
 export interface McpServerOptions {
   config?: ServerConfig;
   authorizer?: UserAuthorizer;
+  storage?: EvidenceStorageLike;
+  evidenceFetcher?: typeof fetch;
 }
 
 export function createEodcMcpServer(db: Firestore, options: McpServerOptions = {}): McpServer {
   const server = new McpServer({
     name: "eodc-intelligence-mcp",
-    version: "1.1.0",
+    version: "1.2.0",
   });
 
-  const assertOrderWriteAuthorized = async (
+  const assertWriteAuthorized = async (
     ctx: { companyId: string; uid: string; email: string },
-    authInfo: AuthInfo | undefined
+    authInfo: AuthInfo | undefined,
+    policy: {
+      enabled: boolean;
+      disabledMessage: string;
+      requiredScope: string;
+      allowedEmails: string[];
+      allowedRoles?: string[];
+      deniedMessage: string;
+    }
   ) => {
-    if (options.config && !options.config.enableSalesOrderWrite) {
-      throw new Error("La creación y edición de pedidos vía MCP está deshabilitada.");
+    if (!policy.enabled) {
+      throw new Error(policy.disabledMessage);
     }
     const scopes = Array.isArray(authInfo?.scopes) ? authInfo.scopes : [];
-    if (!scopes.includes("erp:orders:write")) {
+    if (!scopes.includes(policy.requiredScope)) {
       throw new Error(
-        "El token actual no incluye el permiso 'erp:orders:write'. Reconecta o reautoriza el conector MCP en ChatGPT."
+        `El token actual no incluye el permiso '${policy.requiredScope}'. Reconecta o reautoriza el conector MCP en ChatGPT.`
       );
     }
 
@@ -153,27 +174,27 @@ export function createEodcMcpServer(db: Firestore, options: McpServerOptions = {
       currentRole = profile.role?.trim().toLowerCase();
     }
 
-    const allowedEmails = options.config?.salesOrderWriteAllowedEmails || [];
-    if (allowedEmails.length > 0 && !allowedEmails.includes(currentEmail)) {
-      throw new Error("Tu usuario no tiene permisos para crear o editar pedidos desde el MCP.");
+    if (policy.allowedEmails.length > 0 && !policy.allowedEmails.includes(currentEmail)) {
+      throw new Error(policy.deniedMessage);
     }
 
-    const allowedRoles = options.config?.salesOrderWriteAllowedRoles || [];
+    const allowedRoles = policy.allowedRoles || [];
     if (allowedRoles.length > 0 && (!currentRole || !allowedRoles.includes(currentRole))) {
-      throw new Error("Tu rol en el ERP no tiene permisos para crear o editar pedidos desde el MCP.");
+      throw new Error(policy.deniedMessage);
     }
   };
 
-  const withOrderWriteAudit = async <T>(
+  const withWriteAudit = async <T>(
     toolName: string,
     payload: unknown,
     authInfo: AuthInfo | undefined,
+    policy: Parameters<typeof assertWriteAuthorized>[2],
     runner: (ctx: { companyId: string; uid: string; email: string }) => Promise<IntelligenceResult<T>>
   ) => {
     const start = Date.now();
     const ctx = extractAuthContext(authInfo);
     try {
-      await assertOrderWriteAuthorized(ctx, authInfo);
+      await assertWriteAuthorized(ctx, authInfo, policy);
       const result = await runner(ctx);
       logEvent("INFO", "mcp_write_tool_call", {
         tool: toolName,
@@ -198,6 +219,23 @@ export function createEodcMcpServer(db: Firestore, options: McpServerOptions = {
       throw err;
     }
   };
+
+  const orderWritePolicy = () => ({
+    enabled: options.config ? options.config.enableSalesOrderWrite : true,
+    disabledMessage: "La creación y edición de pedidos vía MCP está deshabilitada.",
+    requiredScope: "erp:orders:write",
+    allowedEmails: options.config?.salesOrderWriteAllowedEmails || [],
+    allowedRoles: options.config?.salesOrderWriteAllowedRoles || [],
+    deniedMessage: "Tu usuario no tiene permisos para crear o editar pedidos desde el MCP.",
+  });
+
+  const evidenceWritePolicy = () => ({
+    enabled: options.config ? options.config.enablePaymentEvidenceWrite : true,
+    disabledMessage: "La carga de evidencias de pago vía MCP está deshabilitada.",
+    requiredScope: "erp:evidences:write",
+    allowedEmails: options.config?.paymentEvidenceWriteAllowedEmails || [],
+    deniedMessage: "Tu usuario no tiene permisos para subir evidencias de pago desde el MCP.",
+  });
 
   const withAudit = async <T>(
     toolName: string,
@@ -623,7 +661,7 @@ export function createEodcMcpServer(db: Firestore, options: McpServerOptions = {
       annotations: ORDER_WRITE_ANNOTATIONS,
     },
     async (args, extra) =>
-      withOrderWriteAudit("create_sales_order", args, extra.authInfo, (ctx) =>
+      withWriteAudit("create_sales_order", args, extra.authInfo, orderWritePolicy(), (ctx) =>
         createSalesOrder(db, ctx.companyId, args, { uid: ctx.uid, email: ctx.email })
       )
   );
@@ -660,9 +698,63 @@ export function createEodcMcpServer(db: Firestore, options: McpServerOptions = {
       annotations: ORDER_WRITE_ANNOTATIONS,
     },
     async (args, extra) =>
-      withOrderWriteAudit("update_sales_order", args, extra.authInfo, (ctx) =>
+      withWriteAudit("update_sales_order", args, extra.authInfo, orderWritePolicy(), (ctx) =>
         updateSalesOrder(db, ctx.companyId, args, { uid: ctx.uid, email: ctx.email })
       )
+  );
+
+  // 15. create_payment_evidence (escritura acotada a evidencias-pago)
+  server.registerTool(
+    "create_payment_evidence",
+    {
+      title: "Registrar Evidencia de Pago (Imagen o PDF)",
+      description:
+        "Recibe una imagen o PDF enviado por el usuario en ChatGPT, lo valida y guarda en Firebase Storage y crea una nueva evidencia de pago (payment_evidences) pendiente de confirmación de Tesorería (confirmed=false). Usa search_order_catalog antes para resolver clientId y locationId reales.",
+      inputSchema: {
+        file: OpenAIUploadedFileSchema.describe(
+          "Archivo (imagen o PDF) enviado por el usuario en la conversación."
+        ),
+        clientId: z.string().min(1).describe("ID del cliente obtenido con search_order_catalog (obligatorio)."),
+        locationId: z.string().optional().describe("ID de la sucursal."),
+        locationName: z.string().optional().describe("Nombre de la sucursal si no se conoce el ID."),
+        date: z
+          .string()
+          .regex(/^\d{4}-\d{2}-\d{2}$/)
+          .optional()
+          .describe("Fecha del comprobante YYYY-MM-DD (por defecto hoy America/Mexico_City)."),
+        amount: z
+          .number()
+          .positive()
+          .optional()
+          .describe("Monto del pago detectado en el comprobante (opcional)."),
+        notes: z
+          .string()
+          .max(2000)
+          .optional()
+          .describe("Notas o referencia bancaria detectada en el comprobante."),
+      },
+      annotations: ORDER_WRITE_ANNOTATIONS,
+      _meta: {
+        "openai/fileParams": ["file"],
+      },
+    },
+    async (args, extra) =>
+      withWriteAudit("create_payment_evidence", args, extra.authInfo, evidenceWritePolicy(), (ctx) => {
+        if (!options.storage) {
+          throw new Error("El servicio de Firebase Storage no está inicializado en el servidor MCP.");
+        }
+        return createPaymentEvidence(
+          db,
+          options.storage,
+          ctx.companyId,
+          args,
+          { uid: ctx.uid, email: ctx.email },
+          {
+            storageBucket: options.config?.firebaseStorageBucket,
+            fetcher: options.evidenceFetcher,
+          }
+        );
+      })
   );
 
   return server;

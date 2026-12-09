@@ -7,7 +7,10 @@ export interface ServerConfig {
   enableSalesOrderWrite: boolean;
   salesOrderWriteAllowedEmails: string[];
   salesOrderWriteAllowedRoles: string[];
+  enablePaymentEvidenceWrite: boolean;
+  paymentEvidenceWriteAllowedEmails: string[];
   firebaseProjectId?: string;
+  firebaseStorageBucket: string;
   firebaseClientEmail?: string;
   firebasePrivateKey?: string;
   firebaseWeb: {
@@ -56,9 +59,22 @@ export function loadConfig(): ServerConfig {
     .map((s) => s.trim().toLowerCase())
     .filter(Boolean);
 
+  const rawEvidenceToggle = cleanEnv(process.env.MCP_ENABLE_PAYMENT_EVIDENCE_WRITE).toLowerCase();
+  const enablePaymentEvidenceWrite = rawEvidenceToggle !== "false" && rawEvidenceToggle !== "0";
+
+  const paymentEvidenceWriteAllowedEmails = cleanEnv(
+    process.env.MCP_EVIDENCE_WRITE_ALLOWED_EMAILS
+  )
+    .split(",")
+    .map((s) => s.trim().toLowerCase())
+    .filter(Boolean);
+
   const firebaseProjectId = cleanEnv(process.env.FIREBASE_PROJECT_ID) || undefined;
   const firebaseWebProjectId =
     cleanEnv(process.env.FIREBASE_WEB_PROJECT_ID) || firebaseProjectId || "";
+  const firebaseStorageBucket =
+    cleanEnv(process.env.FIREBASE_STORAGE_BUCKET) ||
+    (firebaseWebProjectId ? `${firebaseWebProjectId}.firebasestorage.app` : "");
 
   return {
     port,
@@ -70,7 +86,10 @@ export function loadConfig(): ServerConfig {
     enableSalesOrderWrite,
     salesOrderWriteAllowedEmails,
     salesOrderWriteAllowedRoles,
+    enablePaymentEvidenceWrite,
+    paymentEvidenceWriteAllowedEmails,
     firebaseProjectId,
+    firebaseStorageBucket,
     firebaseClientEmail: cleanEnv(process.env.FIREBASE_CLIENT_EMAIL) || undefined,
     firebasePrivateKey: process.env.FIREBASE_PRIVATE_KEY
       ? process.env.FIREBASE_PRIVATE_KEY.replace(/\\n/g, "\n").replace(/^["']|["']$/g, "")

@@ -6,8 +6,10 @@ import {
   createPaymentEvidence,
   createSalesOrder,
   getAccountsPayableSummary,
+  getAccountsReceivableReportData,
   getAccountsReceivableSummary,
   getClientReceivableDetail,
+  getMexicoTodayISO,
   getPnlStatement,
   getProviderPayableDetail,
   getRealCashFlow,
@@ -25,6 +27,7 @@ import {
 import type { ServerConfig } from "./config.js";
 import type { UserAuthorizer } from "./firebase.js";
 import { logEvent } from "./logger.js";
+import { createCxCPdfDownloadToken } from "./reportTokens.js";
 
 const READ_ONLY_ANNOTATIONS = {
   readOnlyHint: true,
@@ -754,6 +757,79 @@ export function createEodcMcpServer(db: Firestore, options: McpServerOptions = {
             fetcher: options.evidenceFetcher,
           }
         );
+      })
+  );
+
+  // 16. export_accounts_receivable_pdf (solo lectura: enlace firmado de descarga PDF CxC)
+  server.registerTool(
+    "export_accounts_receivable_pdf",
+    {
+      title: "Exportar Reporte PDF de Cuentas por Cobrar (CxC)",
+      description:
+        "Genera el reporte detallado en PDF de Cuentas por Cobrar (idéntico al de la sección Cuentas por Cobrar del ERP: tarjetas KPI + detalle por cliente de facturas, remisiones, pedidos y anticipos) y devuelve un enlace temporal HTTPS (downloadUrl) listo para descargar.",
+      inputSchema: {
+        period: PeriodFilterSchema,
+        locationId: z.string().optional().describe("ID de sucursal específico."),
+        locationName: z.string().optional().describe("Nombre de sucursal."),
+        clientId: z.string().optional().describe("ID específico de cliente."),
+        clientSearch: z.string().optional().describe("Filtro parcial por nombre o RFC del cliente."),
+        onlyOverdue: z.boolean().optional().describe("Si true, incluye solo documentos vencidos."),
+      },
+      annotations: READ_ONLY_ANNOTATIONS,
+    },
+    async (args, extra) =>
+      withAudit("export_accounts_receivable_pdf", args, extra.authInfo, async (ctx) => {
+        if (!options.config) {
+          throw new Error("Configuración del servidor faltante para generar enlace de descarga.");
+        }
+        const filters = {
+          period: args.period as PeriodFilter | undefined,
+          locationId: args.locationId,
+          locationName: args.locationName,
+          clientId: args.clientId,
+          clientSearch: args.clientSearch,
+          onlyOverdue: args.onlyOverdue,
+        };
+        const reportData = await getAccountsReceivableReportData(db, ctx.companyId, filters);
+        const { downloadUrl, expiresAt } = await createCxCPdfDownloadToken(options.config, {
+          uid: ctx.uid,
+          companyId: ctx.companyId,
+          filters,
+        });
+        const fileName = `detallado_cuentas_cobrar_${getMexicoTodayISO()}.pdf`;
+        const documentsCount = reportData.clientGroups.reduce(
+          (sum, g) => sum + g.documentsCount,
+          0
+        );
+
+        return {
+          data: {
+            downloadUrl,
+            fileName,
+            mimeType: "application/pdf",
+            expiresAt,
+            filterSummary: reportData.filterSummary,
+            kpis: reportData.kpis,
+            clientsCount: reportData.clientGroups.length,
+            documentsCount,
+            clientsPreview: reportData.clientGroups.slice(0, 10).map((g) => ({
+              clientId: g.clientId,
+              clientName: g.clientName,
+              documentsCount: g.documentsCount,
+              totalSaldo: g.totalSaldo,
+            })),
+          },
+          metadata: {
+            companyId: ctx.companyId,
+            currency: "MXN",
+            appliedRange: reportData.appliedRange,
+            taxCriteria:
+              "Reporte PDF Detalle de Cuentas por Cobrar en MXN con IVA (facturas, remisiones, pedidos y anticipos).",
+            warnings: reportData.warnings,
+            scannedDocsCount: reportData.scannedDocsCount,
+            generatedAt: new Date().toISOString(),
+          },
+        };
       })
   );
 

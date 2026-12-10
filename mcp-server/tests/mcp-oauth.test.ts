@@ -435,7 +435,7 @@ describe("EODC Intelligence MCP Server (OAuth 2.1 PKCE + 10 Streamable HTTP Tool
     await client.connect(transport);
 
     const listed = await client.listTools();
-    assert.equal(listed.tools.length, 15);
+    assert.equal(listed.tools.length, 16);
     const writeToolNames = new Set([
       "create_sales_order",
       "update_sales_order",

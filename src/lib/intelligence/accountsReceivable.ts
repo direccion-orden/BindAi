@@ -573,6 +573,118 @@ export async function loadAccountsReceivableDataset(
   return { clients, locations, pedidos, remisiones, facturas, payments, anticipos };
 }
 
+export interface AccountsReceivableReportOptions extends AccountsReceivableFilterOptions {
+  locationName?: string;
+  clientId?: string;
+}
+
+export interface AccountsReceivableReportData {
+  kpis: {
+    totalCuentasCobrar: number;
+    facturasPendientes: number;
+    remisionesPedidos: number;
+    anticiposCreditos: number;
+  };
+  clientGroups: ClientReceivableGroup[];
+  filterSummary: string;
+  appliedRange: IntelligenceResult<AccountsReceivableSummaryData>["metadata"]["appliedRange"];
+  warnings: string[];
+  scannedDocsCount: number;
+}
+
+export async function getAccountsReceivableReportData(
+  db: Firestore,
+  companyId: string,
+  options: AccountsReceivableReportOptions = {}
+): Promise<AccountsReceivableReportData> {
+  const dataset = await loadAccountsReceivableDataset(db, companyId);
+
+  let resolvedLocationId = options.locationId;
+  let resolvedLocationLabel: string | undefined;
+  if (resolvedLocationId && resolvedLocationId !== "all") {
+    const loc = dataset.locations.find((l) => l.id === resolvedLocationId);
+    resolvedLocationLabel = loc
+      ? String(loc.name || loc.Name || resolvedLocationId)
+      : resolvedLocationId;
+  } else if (options.locationName?.trim()) {
+    const target = normalizeText(options.locationName);
+    const loc = dataset.locations.find((l) =>
+      normalizeText(String(l.name || l.Name || "")).includes(target)
+    );
+    if (!loc) {
+      throw new Error(`No se encontró ninguna sucursal coincidente con '${options.locationName}'.`);
+    }
+    resolvedLocationId = loc.id;
+    resolvedLocationLabel = String(loc.name || loc.Name || loc.id);
+  }
+
+  const referenceDate = new Date();
+  const { clientGroups: rawGroups, range, docsMissingDueDate } = buildConsolidatedReceivableDocs(
+    dataset,
+    {
+      period: options.period,
+      locationId: resolvedLocationId,
+      clientSearch: options.clientSearch,
+      onlyOverdue: options.onlyOverdue,
+    },
+    referenceDate
+  );
+
+  const clientGroups = options.clientId
+    ? rawGroups.filter((c) => c.clientId === options.clientId)
+    : rawGroups;
+
+  let totalCuentasCobrar = 0;
+  let facturasPendientes = 0;
+  let remisionesPedidos = 0;
+  let anticiposCreditos = 0;
+
+  for (const cg of clientGroups) {
+    totalCuentasCobrar += cg.totalSaldo;
+    for (const d of cg.documents) {
+      if (d.type === "factura") facturasPendientes += d.saldoPendiente;
+      else if (d.type === "remision" || d.type === "pedido") remisionesPedidos += d.saldoPendiente;
+      else if (d.type === "anticipo") anticiposCreditos += d.pagosAplicados;
+    }
+  }
+
+  const activeFilters: string[] = [];
+  if (options.clientSearch?.trim()) activeFilters.push(`Cliente: "${options.clientSearch.trim()}"`);
+  if (options.clientId?.trim()) activeFilters.push(`Cliente ID: ${options.clientId.trim()}`);
+  if (resolvedLocationLabel) activeFilters.push(`Sucursal: ${resolvedLocationLabel}`);
+  if (range.startDate || range.endDate) {
+    activeFilters.push(`Periodo: ${range.label}`);
+  }
+  if (options.onlyOverdue) activeFilters.push("Solo vencidos");
+
+  const warnings: string[] = [];
+  if (docsMissingDueDate > 0) {
+    warnings.push(
+      `${docsMissingDueDate} documentos sin campo dueDate explícito calcularon su antigüedad usando un plazo estándar de 30 días desde la fecha de emisión.`
+    );
+  }
+
+  return {
+    kpis: {
+      totalCuentasCobrar: roundMoney(totalCuentasCobrar),
+      facturasPendientes: roundMoney(facturasPendientes),
+      remisionesPedidos: roundMoney(remisionesPedidos),
+      anticiposCreditos: roundMoney(anticiposCreditos),
+    },
+    clientGroups,
+    filterSummary: activeFilters.length > 0 ? activeFilters.join(" | ") : "Ninguno",
+    appliedRange: range,
+    warnings,
+    scannedDocsCount:
+      dataset.clients.length +
+      dataset.pedidos.length +
+      dataset.remisiones.length +
+      dataset.facturas.length +
+      dataset.payments.length +
+      dataset.anticipos.length,
+  };
+}
+
 export async function getAccountsReceivableSummary(
   db: Firestore,
   companyId: string,

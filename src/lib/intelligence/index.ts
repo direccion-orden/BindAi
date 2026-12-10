@@ -96,17 +96,26 @@ export {
 export {
   computeAccountsReceivableSummary,
   computeClientReceivableDetail,
+  getAccountsReceivableReportData,
   getAccountsReceivableSummary,
   getClientReceivableDetail,
   isDocumentPaymentMatch,
   loadAccountsReceivableDataset,
   type AccountsReceivableFilterOptions,
   type AccountsReceivableInputDataset,
+  type AccountsReceivableReportData,
+  type AccountsReceivableReportOptions,
   type AccountsReceivableSummaryData,
   type ClientReceivableDetailData,
   type ClientReceivableGroup,
   type ReceivableDocRow,
 } from "./accountsReceivable";
+
+export {
+  generateAccountsReceivablePdf,
+  renderAccountsReceivablePdfBuffer,
+  type GeneratedCxCPdfResult,
+} from "./accountsReceivablePdf";
 
 export {
   computeAccountsPayableSummary,

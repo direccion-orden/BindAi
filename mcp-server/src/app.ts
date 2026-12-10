@@ -2,7 +2,10 @@ import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/
 import cors from "cors";
 import express, { type Express, type Request, type Response } from "express";
 import type { Firestore } from "firebase-admin/firestore";
-import type { EvidenceStorageLike } from "../../src/lib/intelligence/index.js";
+import {
+  generateAccountsReceivablePdf,
+  type EvidenceStorageLike,
+} from "../../src/lib/intelligence/index.js";
 import type { ServerConfig } from "./config.js";
 import type { UserAuthorizer } from "./firebase.js";
 import { logEvent } from "./logger.js";
@@ -12,6 +15,7 @@ import {
   createOAuthRouter,
 } from "./oauth.js";
 import { createRateLimiter } from "./rateLimit.js";
+import { verifyCxCPdfDownloadToken } from "./reportTokens.js";
 import { createEodcMcpServer } from "./tools.js";
 
 export interface AppDependencies {
@@ -166,6 +170,53 @@ export function createApp(deps: AppDependencies): Express {
   };
   app.get("/mcp", bearerAuth, methodNotAllowed);
   app.delete("/mcp", bearerAuth, methodNotAllowed);
+
+  // Signed temporary download endpoint for CxC PDF reports requested via MCP
+  const reportDownloadLimiter = createRateLimiter({
+    windowMs: 60_000,
+    maxRequests: 30,
+  });
+
+  app.get("/reports/cxc-pdf", reportDownloadLimiter, async (req: Request, res: Response) => {
+    const token = String(req.query.token || "").trim();
+    if (!token) {
+      res.status(400).json({ error: "missing_token", message: "Token de descarga requerido." });
+      return;
+    }
+
+    try {
+      const payload = await verifyCxCPdfDownloadToken(config, token);
+      const profile = await authorizer.revalidateUid(payload.uid);
+      if (profile.companyId !== payload.companyId) {
+        res.status(403).json({ error: "forbidden", message: "Empresa no autorizada." });
+        return;
+      }
+
+      const { buffer, fileName, reportData } = await generateAccountsReceivablePdf(
+        db,
+        payload.companyId,
+        payload.filters
+      );
+
+      logEvent("INFO", "cxc_pdf_downloaded", {
+        uid: profile.uid,
+        email: profile.email,
+        companyId: payload.companyId,
+        clientsCount: reportData.clientGroups.length,
+        totalCuentasCobrar: reportData.kpis.totalCuentasCobrar,
+      });
+
+      res.setHeader("Content-Type", "application/pdf");
+      res.setHeader("Content-Disposition", `attachment; filename="${fileName}"`);
+      res.setHeader("Cache-Control", "no-store");
+      res.setHeader("Content-Length", String(buffer.byteLength));
+      res.send(buffer);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : "Token inválido o expirado.";
+      logEvent("WARNING", "cxc_pdf_download_denied", { error: msg });
+      res.status(401).json({ error: "invalid_download_token", message: msg });
+    }
+  });
 
   return app;
 }

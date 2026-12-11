@@ -136,12 +136,16 @@ export async function generateClientStatementPDFAndUpload(
   // Consolidate Payments (Pagos Directos)
   paymentsSnap.docs.forEach((docSnap: any) => {
     const d = docSnap.data();
+    const status = String(d.status || "").trim().toLowerCase();
+    if (status === "cancelado" || status === "cancelada" || status === "cancelled") {
+      return;
+    }
     const amt = parseFloat(d.amount) || 0;
     const refLower = (d.reference || "").toLowerCase();
     if (refLower.includes("anticipo")) {
       return;
     }
-    if (amt > 0.01) {
+    if (amt >= 0.01) {
       lines.push({
         date: extractDate(d.createdAt),
         type: "Payment",
@@ -157,6 +161,10 @@ export async function generateClientStatementPDFAndUpload(
   // Consolidate Anticipos
   anticiposSnap.docs.forEach((docSnap: any) => {
     const ant = docSnap.data();
+    const status = String(ant.status || "").trim().toLowerCase();
+    if (status === "cancelado" || status === "cancelada" || status === "cancelled") {
+      return;
+    }
     const folio = ant.folio ? `ANT-${String(ant.folio).padStart(4, "0")}` : `ANT-${docSnap.id?.substring(0, 5).toUpperCase()}`;
     const date = extractDate(ant.receivedAt) || extractDate(ant.createdAt);
 
@@ -179,18 +187,22 @@ export async function generateClientStatementPDFAndUpload(
   });
 
   // Compute runningBalance and totals
+  const round2 = (n: number) => {
+    const r = Math.round((n + Number.EPSILON) * 100) / 100;
+    return Object.is(r, -0) ? 0 : r;
+  };
   let totalCargos = 0;
   let totalAbonos = 0;
   let runningBalance = 0;
 
   for (const line of lines) {
-    totalCargos += line.cargo;
-    totalAbonos += line.abono;
-    runningBalance += line.abono - line.cargo;
+    totalCargos = round2(totalCargos + line.cargo);
+    totalAbonos = round2(totalAbonos + line.abono);
+    runningBalance = round2(runningBalance + line.abono - line.cargo);
     line.runningBalance = runningBalance;
   }
 
-  const saldoTotal = totalAbonos - totalCargos;
+  const saldoTotal = round2(totalAbonos - totalCargos);
 
   // 2. Generate PDF using jsPDF
   const doc = new jsPDF({ orientation: "landscape", unit: "mm", format: "letter" });

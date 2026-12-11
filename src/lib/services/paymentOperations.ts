@@ -130,13 +130,37 @@ export async function cancelPaymentOperation(companyId: string, paymentId: strin
         // Remove this application from the applications array if it exists
         let newApplications = Array.isArray(antData.applications) ? [...antData.applications] : [];
         const initialLength = newApplications.length;
-        
-        // Match by documentId (order-2781, etc)
+
+        // 1) Primary match by documentId (order-2781, etc.)
         newApplications = newApplications.filter(app => app.erpDocumentId !== documentId);
-        
+
+        // 2) Fallback match by documentNumber or exact amount (handles legacy remission/order cross-cancellation)
+        if (newApplications.length === initialLength && newApplications.length > 0) {
+          const stripPrefix = (v: unknown) =>
+            String(v || "").trim().toUpperCase().replace(/^(PED|REM|FAC|ORD)-/, "");
+          const payDocNum = stripPrefix(payment.documentNumber);
+
+          let idxToRemove = payDocNum
+            ? newApplications.findIndex(app => stripPrefix(app.erpDocumentNumber) === payDocNum)
+            : -1;
+
+          if (idxToRemove === -1) {
+            idxToRemove = newApplications.findIndex(
+              app => Math.abs((parseFloat(app.amount) || 0) - amountToRevert) <= 0.01
+            );
+          }
+
+          if (idxToRemove !== -1) {
+            newApplications.splice(idxToRemove, 1);
+          }
+        }
+
         const updates: any = {
           balance: newBalance,
-          status: newBalance >= (antData.amount || 0) - 0.01 ? "pending" : "partially_applied",
+          status:
+            newApplications.length === 0 || newBalance >= (antData.amount || 0) - 0.01
+              ? "pending"
+              : "partially_applied",
           updatedAt: new Date().toISOString()
         };
 

@@ -79,12 +79,34 @@ export default function DashboardPage() {
     }
   };
 
+  const normalizeAnticipoStatus = (status: unknown): string => {
+    const clean = String(status || "").trim().toLowerCase();
+    if (clean === "pendiente" || clean === "pending") return "pending";
+    if (clean === "parcial" || clean === "partially_applied") return "partially_applied";
+    if (clean === "aplicado" || clean === "applied") return "applied";
+    return clean;
+  };
+
+  const formatAnticipoDate = (val: unknown): string => {
+    if (!val) return "";
+    if (typeof val === "object" && val !== null && "toDate" in val && typeof (val as { toDate: () => Date }).toDate === "function") {
+      const d = (val as { toDate: () => Date }).toDate();
+      return Number.isNaN(d.getTime()) ? "" : d.toLocaleDateString();
+    }
+    const str = String(val).trim();
+    if (!str) return "";
+    const parsed = /^\d{4}-\d{2}-\d{2}$/.test(str)
+      ? new Date(`${str}T12:00:00`)
+      : new Date(str);
+    return Number.isNaN(parsed.getTime()) ? "" : parsed.toLocaleDateString();
+  };
+
   const filteredAnticipos = anticipos.filter(a => {
     const matchesSearch = 
       (a.clientName?.toLowerCase() || "").includes(searchQuery.toLowerCase()) || 
       (a.reference?.toLowerCase() || "").includes(searchQuery.toLowerCase());
     
-    const matchesStatus = statusFilter === "all" || a.status === statusFilter;
+    const matchesStatus = statusFilter === "all" || normalizeAnticipoStatus(a.status) === statusFilter;
     
     // Date filter
     let matchesDate = true;
@@ -135,7 +157,7 @@ export default function DashboardPage() {
   };
 
   const getStatusBadge = (status: string) => {
-    switch(status) {
+    switch(normalizeAnticipoStatus(status)) {
       case "pending":
         return <span className="bg-yellow-100 text-yellow-800 px-2 py-0.5 rounded-full text-xs font-semibold">Pendiente</span>;
       case "partially_applied":
@@ -291,7 +313,7 @@ export default function DashboardPage() {
                     <TableCell className="font-semibold text-muted-foreground whitespace-nowrap hidden md:table-cell">
                       ANT-{a.folio ? String(a.folio).padStart(4, '0') : a.id.substring(0, 5).toUpperCase()}
                     </TableCell>
-                    <TableCell>{a.receivedAt ? new Date(a.receivedAt + "T12:00:00").toLocaleDateString() : (a.createdAt?.toDate ? a.createdAt.toDate().toLocaleDateString() : 'N/A')}</TableCell>
+                    <TableCell>{formatAnticipoDate(a.receivedAt) || formatAnticipoDate(a.createdAt) || 'N/A'}</TableCell>
                     <TableCell className="font-medium">{a.clientName}</TableCell>
                     <TableCell>{a.paymentTermName || '-'}</TableCell>
                     <TableCell className="hidden md:table-cell">{a.bankAccountName || '-'}</TableCell>
@@ -327,7 +349,7 @@ export default function DashboardPage() {
                             Historial de Aplicaciones:
                           </span>
                           {a.applications.map((app: any, idx: number) => {
-                            const dateStr = app.appliedAt ? new Date(app.appliedAt + "T12:00:00").toLocaleDateString() : '';
+                            const dateStr = formatAnticipoDate(app.appliedAt);
                             return (
                               <div key={idx} className="flex items-center gap-2 text-xs py-0.5">
                                 <span className="text-muted-foreground w-20">{dateStr}</span>

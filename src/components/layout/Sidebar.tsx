@@ -95,6 +95,15 @@ export function Sidebar({ isMobileOpen, onCloseMobile }: { isMobileOpen?: boolea
       ]
     },
     {
+      title: "Producción",
+      icon: Factory,
+      items: [
+        { href: "/inventarios/produccion", label: "Órdenes de Producción", icon: Factory, exact: true },
+        { href: "/inventarios/produccion/formulas", label: "Fórmulas (BOM)", icon: Layers },
+        { href: "/inventarios/produccion/factoryflow", label: "FactoryFlow", icon: ClipboardList },
+      ]
+    },
+    {
       title: "Inventario",
       icon: Boxes,
       items: [
@@ -106,7 +115,6 @@ export function Sidebar({ isMobileOpen, onCloseMobile }: { isMobileOpen?: boolea
         { href: "/inventarios/ajustes", label: "Ajustes (Mermas)", icon: FileText },
         { href: "/inventarios/auditorias", label: "Auditorías (Conteos)", icon: Calculator },
         { href: "/inventarios/ddmrp", label: "Buffer DDMRP", icon: LineChart },
-        { href: "/inventarios/produccion", label: "Producción", icon: Factory },
       ]
     },
     {

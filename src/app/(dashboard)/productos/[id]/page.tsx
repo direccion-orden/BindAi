@@ -31,6 +31,8 @@ export default function EditarProductoPage() {
   const [productType, setProductType] = useState("");
   const [status, setStatus] = useState<'ACTIVE' | 'ARCHIVED' | 'DRAFT'>('DRAFT');
   const [inventoryRole, setInventoryRole] = useState<'PRODUCTO' | 'MATERIA_PRIMA' | 'AMBOS'>('PRODUCTO');
+  const [sheetWidthCm, setSheetWidthCm] = useState("");
+  const [sheetHeightCm, setSheetHeightCm] = useState("");
   const [isService, setIsService] = useState(false);
   const [categories, setCategories] = useState<{ id: string; name: string }[]>(
     [],
@@ -148,10 +150,15 @@ export default function EditarProductoPage() {
     // Vendors
     const qV = query(collection(db, "companies", companyId, "vendors"));
     const unsubV = onSnapshot(qV, (snap) => {
-      const v = snap.docs.map((doc) => {
-        const d = doc.data();
-        return { id: doc.id, name: d.name || d.Name || d.RazonSocial || d.NombreComercial || d.LegalName || d.ComercialName || "Sin nombre" };
-      });
+      const v = snap.docs
+        .map((doc) => {
+          const d = doc.data();
+          const name = String(
+            d.name || d.Name || d.RazonSocial || d.NombreComercial || d.LegalName || d.ComercialName || "Sin nombre"
+          ).trim();
+          return { id: doc.id, name };
+        })
+        .sort((a, b) => a.name.localeCompare(b.name, "es", { sensitivity: "base" }));
       setAvailableVendors(v);
     });
 
@@ -185,6 +192,8 @@ export default function EditarProductoPage() {
       setProductType(data.productType || "");
       setStatus(data.status || "DRAFT");
       setInventoryRole(data.inventoryRole || "PRODUCTO");
+      setSheetWidthCm(data.sheetWidthCm ? String(data.sheetWidthCm) : "");
+      setSheetHeightCm(data.sheetHeightCm ? String(data.sheetHeightCm) : "");
       setIsService(!!data.isService);
       setSatProductCode(data.satProductCode || "");
       setSatProductName(data.satProductName || "");
@@ -362,6 +371,15 @@ export default function EditarProductoPage() {
         }
       }
 
+      const parsedWidthCm = parseFloat(sheetWidthCm);
+      const parsedHeightCm = parseFloat(sheetHeightCm);
+      const hasSheetDims =
+        (inventoryRole === "MATERIA_PRIMA" || inventoryRole === "AMBOS") &&
+        Number.isFinite(parsedWidthCm) &&
+        parsedWidthCm > 0 &&
+        Number.isFinite(parsedHeightCm) &&
+        parsedHeightCm > 0;
+
       const updatedProduct: Partial<ShopifyProduct> = {
         initialCost: parseFloat(initialCost) || 0,
         title,
@@ -370,6 +388,11 @@ export default function EditarProductoPage() {
         productType,
         status,
         inventoryRole,
+        sheetWidthCm: hasSheetDims ? parsedWidthCm : null,
+        sheetHeightCm: hasSheetDims ? parsedHeightCm : null,
+        sheetAreaCm2: hasSheetDims
+          ? Math.round(parsedWidthCm * parsedHeightCm * 100) / 100
+          : null,
         isService,
         satProductCode,
         satProductName,
@@ -850,6 +873,63 @@ export default function EditarProductoPage() {
               <option value="MATERIA_PRIMA">Materia Prima (Para ensambles)</option>
               <option value="AMBOS">Ambos (Para venta y ensambles)</option>
             </select>
+
+            {(inventoryRole === "MATERIA_PRIMA" || inventoryRole === "AMBOS") && (
+              <div className="pt-4 border-t space-y-2.5">
+                <div className="flex items-center justify-between">
+                  <h4 className="text-sm font-semibold">
+                    Dimensiones de hoja / placa (opcional)
+                  </h4>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setSheetWidthCm("122");
+                      setSheetHeightCm("244");
+                    }}
+                    className="text-[11px] font-medium text-primary hover:underline"
+                  >
+                    Usar 122×244 cm
+                  </button>
+                </div>
+                <div className="grid grid-cols-2 gap-2">
+                  <div>
+                    <label className="text-xs text-muted-foreground block mb-1">
+                      Ancho (cm)
+                    </label>
+                    <Input
+                      type="number"
+                      min="0"
+                      step="any"
+                      placeholder="122"
+                      value={sheetWidthCm}
+                      onChange={(e) => setSheetWidthCm(e.target.value)}
+                    />
+                  </div>
+                  <div>
+                    <label className="text-xs text-muted-foreground block mb-1">
+                      Largo (cm)
+                    </label>
+                    <Input
+                      type="number"
+                      min="0"
+                      step="any"
+                      placeholder="244"
+                      value={sheetHeightCm}
+                      onChange={(e) => setSheetHeightCm(e.target.value)}
+                    />
+                  </div>
+                </div>
+                {Number(sheetWidthCm) > 0 && Number(sheetHeightCm) > 0 && (
+                  <p className="text-xs text-muted-foreground">
+                    Área total por unidad/hoja:{" "}
+                    <strong className="text-foreground">
+                      {(Number(sheetWidthCm) * Number(sheetHeightCm)).toLocaleString("es-MX")} cm²
+                    </strong>{" "}
+                    ({((Number(sheetWidthCm) * Number(sheetHeightCm)) / 10000).toFixed(4)} m²)
+                  </p>
+                )}
+              </div>
+            )}
 
             <div className="flex items-center gap-2 pt-4 border-t">
               <input

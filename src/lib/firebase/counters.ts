@@ -1,7 +1,7 @@
 import { doc, runTransaction } from "firebase/firestore";
 import { db } from "@/lib/firebase/client";
 
-export type SequenceType = 'cotizaciones' | 'pedidos' | 'remisiones' | 'facturas' | 'gastos' | 'clients' | 'vendors';
+export type SequenceType = 'cotizaciones' | 'pedidos' | 'remisiones' | 'facturas' | 'gastos' | 'clients' | 'vendors' | 'produccion';
 
 export interface SequenceResult {
   formatted: string;
@@ -38,6 +38,7 @@ export async function getNextSequenceDetails(companyId: string, type: SequenceTy
     if (type === 'gastos') prefix = 'GAS';
     if (type === 'clients') prefix = 'CLI';
     if (type === 'vendors') prefix = 'PROV';
+    if (type === 'produccion') prefix = 'PROD';
     
     return {
       formatted: `${prefix}-${nextVal.toString().padStart(5, '0')}`,

@@ -18,6 +18,7 @@ import { ReconciliationAuditView } from "./components/ReconciliationAuditView";
 import { Input } from "@/components/ui/input";
 import { runClientAiReconciliation } from "@/lib/services/autoReconcileClientService";
 import { AiReconcileOptionsModal } from "./components/AiReconcileOptionsModal";
+import { normalizeDate, formatDateDDMMYY } from "@/lib/services/bankTransactionMatcher";
 
 interface BankAccount {
   id: string;
@@ -38,38 +39,7 @@ interface BankAccount {
 }
 
 function normalizeDateToISO(dateStr: string): string {
-  if (!dateStr) return "";
-  
-  // If it's already YYYY-MM-DD
-  if (/^\d{4}-\d{2}-\d{2}$/.test(dateStr)) {
-    return dateStr;
-  }
-
-  // Handle DD-mmm-YY format, e.g. "30-jun-26" or "05-may-26" or "5-may-26"
-  const parts = dateStr.split('-');
-  if (parts.length === 3) {
-    let [day, month, year] = parts;
-    
-    // Normalize year
-    if (year.length === 2) {
-      year = "20" + year;
-    }
-    
-    // Map Spanish/English month names
-    const lowerMonth = month.toLowerCase().substring(0, 3);
-    const monthsMap: Record<string, string> = {
-      ene: "01", feb: "02", mar: "03", abr: "04", may: "05", jun: "06",
-      jul: "07", ago: "08", sep: "09", oct: "10", nov: "11", dic: "12",
-      jan: "01", apr: "04", aug: "08", dec: "12"
-    };
-    
-    const monthNum = monthsMap[lowerMonth] || "01";
-    const formattedDay = day.padStart(2, '0');
-    
-    return `${year}-${monthNum}-${formattedDay}`;
-  }
-
-  return dateStr;
+  return normalizeDate(dateStr, '');
 }
 
 export default function BancosPage() {
@@ -1038,7 +1008,7 @@ export default function BancosPage() {
                                           className="hover:bg-indigo-50/40 cursor-pointer transition-colors group select-none"
                                           title="Haz clic para ver o editar la conciliación de este movimiento"
                                       >
-                                          <td className="px-4 py-3 whitespace-nowrap text-muted-foreground">{tx.date}</td>
+                                          <td className="px-4 py-3 whitespace-nowrap text-muted-foreground font-mono text-xs">{formatDateDDMMYY(tx.date)}</td>
                                           <td className="px-4 py-3">
                                               <p className="font-medium flex items-center gap-2">
                                                 <span className="group-hover:text-indigo-900 transition-colors">{tx.concept}</span>
@@ -1168,7 +1138,7 @@ export default function BancosPage() {
 
                                               <div className="flex-1 flex flex-col gap-1">
                                                   <div className="flex justify-between items-start">
-                                                      <span className="text-[10px] font-semibold font-mono text-slate-400">{tx.date}</span>
+                                                      <span className="text-[10px] font-semibold font-mono text-slate-400">{formatDateDDMMYY(tx.date)}</span>
                                                       <span className={`text-sm font-bold ${isTxCharge ? 'text-red-600' : 'text-emerald-700'}`}>
                                                           {isTxCharge ? '-' : '+'}${Math.abs(tx.amount).toLocaleString('es-MX', { minimumFractionDigits: 2 })}
                                                       </span>

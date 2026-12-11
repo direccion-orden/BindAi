@@ -54,6 +54,9 @@ export interface ShopifyProduct {
   images: ShopifyProductImage[];
   // Firestore specific
   inventoryRole?: 'PRODUCTO' | 'MATERIA_PRIMA' | 'AMBOS';
+  sheetWidthCm?: number | null;
+  sheetHeightCm?: number | null;
+  sheetAreaCm2?: number | null;
   satProductCode?: string;
   satProductName?: string;
   satUnitCode?: string;

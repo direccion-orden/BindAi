@@ -9,7 +9,7 @@ import { Button } from "@/components/ui/button";
 import { Loader2, UploadCloud, X, ArrowRight, CheckCircle2, FileText, AlertCircle, Info, ShieldCheck, CreditCard, ArrowRightLeft } from "lucide-react";
 import { BankTransaction, isCreditAccount } from "@/types/bank";
 import { parseBBVAPdf } from "@/lib/bank-parsers/bbva";
-import { normalizeDate, cleanText, transactionsMatch } from "@/lib/services/bankTransactionMatcher";
+import { normalizeDate, formatDateDDMMYY, cleanText, transactionsMatch } from "@/lib/services/bankTransactionMatcher";
 
 interface BankImportModalProps {
   accounts: any[];
@@ -556,7 +556,7 @@ export function BankImportModal({ accounts, initialAccountId, onClose }: BankImp
                                        }}
                                      />
                                   </td>
-                                  <td className="px-3 py-2 whitespace-nowrap text-muted-foreground font-mono">{tx.date}</td>
+                                  <td className="px-3 py-2 whitespace-nowrap text-muted-foreground font-mono">{formatDateDDMMYY(tx.date)}</td>
                                   <td className="px-3 py-2">
                                      <p className="font-bold text-slate-700 truncate max-w-[250px]" title={tx.concept}>{tx.concept}</p>
                                      {tx.reference && <p className="text-[10px] text-muted-foreground truncate max-w-[250px]">{tx.reference}</p>}

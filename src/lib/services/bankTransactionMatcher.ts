@@ -3,64 +3,138 @@
  * entre diferentes fuentes (Syncfy, cargas masivas CSV, extractos PDF, movimientos manuales).
  */
 
-const SPANISH_MONTHS: Record<string, string> = {
-  ene: '01',
-  feb: '02',
-  mar: '03',
-  abr: '04',
-  may: '05',
-  jun: '06',
-  jul: '07',
-  ago: '08',
-  sep: '09',
-  oct: '10',
-  nov: '11',
-  dic: '12',
+const MONTH_NAME_MAP: Record<string, string> = {
+  ene: '01', enero: '01', jan: '01', january: '01',
+  feb: '02', febrero: '02', february: '02',
+  mar: '03', marzo: '03', march: '03',
+  abr: '04', abril: '04', apr: '04', april: '04',
+  may: '05', mayo: '05',
+  jun: '06', junio: '06', june: '06',
+  jul: '07', julio: '07', july: '07',
+  ago: '08', agosto: '08', aug: '08', august: '08',
+  sep: '09', sept: '09', septiembre: '09', september: '09',
+  oct: '10', octubre: '10', october: '10',
+  nov: '11', noviembre: '11', november: '11',
+  dic: '12', diciembre: '12', dec: '12', december: '12',
 };
 
+function expandTwoDigitYear(yearStr: string): string {
+  if (yearStr.length === 2) {
+    return `20${yearStr}`;
+  }
+  return yearStr;
+}
+
 /**
- * Normaliza cualquier formato de fecha a 'YYYY-MM-DD'
- * Soporta ISO 8601, 'YYYY-MM-DD HH:mm:ss', 'DD/MM/YYYY', 'DD-mes-YYYY' (español), timestamps numéricos y objetos Date.
+ * Normaliza cualquier formato de fecha a 'YYYY-MM-DD'.
+ * Soporta ISO 8601, 'YYYY-MM-DD HH:mm:ss', 'DD/MM/YYYY', 'DD/MM/AA',
+ * 'DD-mes-YYYY', fechas largas en español (ej. 'viernes, 4 de diciembre de 2026'),
+ * timestamps numéricos, objetos Firestore Timestamp y objetos Date.
  */
-export function normalizeDate(raw: any, fallbackStr: string = new Date().toISOString().split('T')[0]): string {
+export function normalizeDate(raw: unknown, fallbackStr: string = new Date().toISOString().split('T')[0]): string {
   if (!raw) return fallbackStr;
 
   if (raw instanceof Date) {
-    return raw.toISOString().split('T')[0];
+    return Number.isNaN(raw.getTime()) ? fallbackStr : raw.toISOString().split('T')[0];
+  }
+
+  if (typeof raw === 'object') {
+    const obj = raw as { toDate?: () => unknown; seconds?: unknown };
+    if (typeof obj.toDate === 'function') {
+      const d = obj.toDate();
+      return d instanceof Date && !Number.isNaN(d.getTime()) ? d.toISOString().split('T')[0] : fallbackStr;
+    }
+    if (typeof obj.seconds === 'number') {
+      return new Date(obj.seconds * 1000).toISOString().split('T')[0];
+    }
   }
 
   if (typeof raw === 'number') {
     const ms = raw < 10000000000 ? raw * 1000 : raw;
-    return new Date(ms).toISOString().split('T')[0];
+    const d = new Date(ms);
+    return Number.isNaN(d.getTime()) ? fallbackStr : d.toISOString().split('T')[0];
   }
 
-  let s = String(raw).trim();
-  if (s.includes('T')) s = s.split('T')[0];
-  if (s.includes(' ')) s = s.split(' ')[0];
+  const original = String(raw).trim();
+  if (!original) return fallbackStr;
 
-  // Formato español ej: 28-jul-2026 o 18-jun-26
-  const spanishMatch = s.toLowerCase().match(/^(\d{1,2})[\/\-]([a-z]{3})[\/\-](\d{2,4})$/);
+  const lowerClean = original
+    .toLowerCase()
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '');
+
+  // 1. Fechas largas en español/texto: "viernes, 11 de diciembre de 2026", "4 de diciembre de 2026", "18-jun-26", "4 dic 2026"
+  const longTextMatch = lowerClean.match(
+    /^(?:[a-z]+[,\s]+)?(\d{1,2})\s*(?:de\s+|[-/]\s*|\s+)([a-z]{3,12})\s*(?:de\s+|del\s+|[-/,]\s*|\s+)(\d{2,4})(?:\s.*)?$/
+  );
+  if (longTextMatch) {
+    const month = MONTH_NAME_MAP[longTextMatch[2]];
+    if (month) {
+      const day = longTextMatch[1].padStart(2, '0');
+      const year = expandTwoDigitYear(longTextMatch[3]);
+      return `${year}-${month}-${day}`;
+    }
+  }
+
+  // 2. Fechas tipo inglés: "Friday, December 11, 2026" o "Dec 11, 2026"
+  const engTextMatch = lowerClean.match(
+    /^(?:[a-z]+[,\s]+)?([a-z]{3,12})\s+(\d{1,2}),?\s+(\d{2,4})(?:\s.*)?$/
+  );
+  if (engTextMatch) {
+    const month = MONTH_NAME_MAP[engTextMatch[1]];
+    if (month) {
+      const day = engTextMatch[2].padStart(2, '0');
+      const year = expandTwoDigitYear(engTextMatch[3]);
+      return `${year}-${month}-${day}`;
+    }
+  }
+
+  // Extraer fecha si viene acompañada de hora ("YYYY-MM-DDTHH:mm:ss" o "DD/MM/YYYY HH:mm")
+  let s = original;
+  if (/^\d{4}[\/\-]\d{1,2}[\/\-]\d{1,2}[T\s]/.test(s) || /^\d{1,2}[\/\-]\d{1,2}[\/\-]\d{2,4}\s/.test(s)) {
+    s = s.split(/[T\s]/)[0];
+  }
+
+  // 3. Formato DD-mmm-YYYY o DD/mmm/YY (ej: 28-jul-2026 o 18-jun-26)
+  const spanishMatch = s.toLowerCase().match(/^(\d{1,2})[\/\-]([a-z]{3,12})[\/\-](\d{2,4})$/);
   if (spanishMatch) {
-    const day = spanishMatch[1].padStart(2, '0');
-    const month = SPANISH_MONTHS[spanishMatch[2]] || '01';
-    let year = spanishMatch[3];
-    if (year.length === 2) year = '20' + year;
-    return `${year}-${month}-${day}`;
+    const month = MONTH_NAME_MAP[spanishMatch[2]];
+    if (month) {
+      const day = spanishMatch[1].padStart(2, '0');
+      const year = expandTwoDigitYear(spanishMatch[3]);
+      return `${year}-${month}-${day}`;
+    }
   }
 
-  // Formato DD/MM/YYYY o DD-MM-YYYY
-  const dmyMatch = s.match(/^(\d{1,2})[\/\-](\d{1,2})[\/\-](\d{4})$/);
+  // 4. Formato DD/MM/YYYY, DD-MM-YYYY, DD/MM/AA o DD-MM-AA
+  const dmyMatch = s.match(/^(\d{1,2})[\/\-](\d{1,2})[\/\-](\d{2,4})$/);
   if (dmyMatch) {
-    return `${dmyMatch[3]}-${dmyMatch[2].padStart(2, '0')}-${dmyMatch[1].padStart(2, '0')}`;
+    const year = expandTwoDigitYear(dmyMatch[3]);
+    return `${year}-${dmyMatch[2].padStart(2, '0')}-${dmyMatch[1].padStart(2, '0')}`;
   }
 
-  // Formato YYYY/MM/DD o YYYY-MM-DD
+  // 5. Formato YYYY/MM/DD o YYYY-MM-DD
   const ymdMatch = s.match(/^(\d{4})[\/\-](\d{1,2})[\/\-](\d{1,2})/);
   if (ymdMatch) {
     return `${ymdMatch[1]}-${ymdMatch[2].padStart(2, '0')}-${ymdMatch[3].padStart(2, '0')}`;
   }
 
-  return s || fallbackStr;
+  return original || fallbackStr;
+}
+
+/**
+ * Formatea una fecha bancaria para mostrarla en formato DD/MM/AA (ej. "11/12/26").
+ * Si el valor almacenado no corresponde a una fecha válida (por ejemplo texto truncado),
+ * devuelve el texto original limpio o "—".
+ */
+export function formatDateDDMMYY(raw: unknown): string {
+  const iso = normalizeDate(raw, '');
+  const match = iso.match(/^(\d{4})-(\d{2})-(\d{2})$/);
+  if (match) {
+    return `${match[3]}/${match[2]}/${match[1].slice(-2)}`;
+  }
+  const clean = raw !== undefined && raw !== null ? String(raw).trim() : '';
+  return clean || '—';
 }
 
 /**

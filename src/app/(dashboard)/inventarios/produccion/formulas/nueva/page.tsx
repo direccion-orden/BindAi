@@ -17,6 +17,7 @@ interface SelectedItem {
   productName: string;
   variantTitle: string;
   quantity: number;
+  quantityInput?: string;
 }
 
 export default function NuevaFormulaPage() {
@@ -86,18 +87,34 @@ export default function NuevaFormulaPage() {
         variantId: variant.id,
         productName: product.title,
         variantTitle: variant.title !== "Default Title" ? variant.title : "",
-        quantity: 1
+        quantity: 1,
+        quantityInput: "1"
       }]);
     }
     setMaterialSearch("");
   };
 
-  const updateMaterialQuantity = (variantId: string, value: number) => {
+  const updateMaterialQuantityInput = (variantId: string, rawValue: string) => {
+    const parsed = parseFloat(rawValue);
     setMaterials(prev => prev.map(m => {
-      if (m.variantId === variantId) {
-        return { ...m, quantity: Math.max(0, value) };
-      }
-      return m;
+      if (m.variantId !== variantId) return m;
+      return {
+        ...m,
+        quantityInput: rawValue,
+        quantity: Number.isFinite(parsed) && parsed >= 0 ? parsed : 0,
+      };
+    }));
+  };
+
+  const normalizeMaterialQuantityOnBlur = (variantId: string) => {
+    setMaterials(prev => prev.map(m => {
+      if (m.variantId !== variantId) return m;
+      const rounded = Math.round(Math.max(0, m.quantity) * 10000) / 10000;
+      return {
+        ...m,
+        quantity: rounded,
+        quantityInput: rounded > 0 ? String(rounded) : "",
+      };
     }));
   };
 
@@ -120,6 +137,10 @@ export default function NuevaFormulaPage() {
       alert("Debes agregar al menos una materia prima.");
       return;
     }
+    if (materials.some(m => !Number.isFinite(m.quantity) || m.quantity <= 0)) {
+      alert("Todas las materias primas deben tener una cantidad requerida mayor a 0.");
+      return;
+    }
     
     setSaving(true);
     try {
@@ -137,7 +158,7 @@ export default function NuevaFormulaPage() {
           productId: m.productId,
           variantId: m.variantId,
           productName: m.productName + (m.variantTitle ? ` - ${m.variantTitle}` : ''),
-          quantity: m.quantity
+          quantity: Math.round(m.quantity * 10000) / 10000
         })),
         createdAt: new Date().toISOString(),
         createdBy: user?.email || "Unknown"
@@ -307,10 +328,13 @@ export default function NuevaFormulaPage() {
                         <label className="text-[10px] font-bold text-muted-foreground uppercase tracking-wider">Cant. Requerida</label>
                         <Input 
                           type="number" 
-                          min={1} 
-                          value={item.quantity}
-                          onChange={(e) => updateMaterialQuantity(item.variantId, parseInt(e.target.value) || 1)}
-                          className="w-24 text-center font-bold"
+                          min="0"
+                          step="any"
+                          placeholder="0.0000"
+                          value={item.quantityInput ?? String(item.quantity)}
+                          onChange={(e) => updateMaterialQuantityInput(item.variantId, e.target.value)}
+                          onBlur={() => normalizeMaterialQuantityOnBlur(item.variantId)}
+                          className="w-28 text-center font-bold"
                         />
                       </div>
                       <Button variant="ghost" size="icon" className="text-destructive mt-4 sm:mt-0" onClick={() => removeMaterial(item.variantId)}>

@@ -12,7 +12,14 @@ import {
 } from "./dateUtils";
 import { type RawRecord, fetchCompanyCollection } from "./firestoreLoader";
 import { normalizeText, roundMoney, toNumber } from "./normalize";
+import {
+  buildReceivablePaymentIndex,
+  isDocumentPaymentMatch,
+  type ReceivablePaymentRecord,
+} from "./receivableMatching";
 import type { AgingBuckets, IntelligenceResult, PeriodFilter } from "./types";
+
+export { isDocumentPaymentMatch };
 
 export interface AccountsReceivableInputDataset {
   clients: RawRecord[];
@@ -95,40 +102,6 @@ export interface AccountsReceivableFilterOptions {
   limit?: number;
 }
 
-export function isDocumentPaymentMatch(
-  docId: string,
-  docNumber: string,
-  docType: string,
-  pm: RawRecord
-): boolean {
-  if (pm.documentType !== docType) return false;
-  if (pm.documentId === docId) return true;
-
-  const cleanDocNum = String(docNumber || "")
-    .replace(/^[A-Z]+-/, "")
-    .split(" ")[0]
-    .trim();
-
-  const cleanPmDocId = String(pm.documentId || "")
-    .replace(/^hist-doc-/, "")
-    .replace(/^invoice-/, "")
-    .replace(/^remission-/, "")
-    .replace(/^pedido-/, "")
-    .replace(/^order-/, "")
-    .replace(/^[A-Z]+-/, "")
-    .split(" ")[0]
-    .trim();
-
-  const cleanPmDocNum = String(pm.documentNumber || "")
-    .replace(/^[A-Z]+-/, "")
-    .trim();
-
-  if (cleanDocNum && (cleanDocNum === cleanPmDocId || cleanDocNum === cleanPmDocNum)) {
-    return true;
-  }
-  return false;
-}
-
 function buildConsolidatedReceivableDocs(
   dataset: AccountsReceivableInputDataset,
   filters: AccountsReceivableFilterOptions | undefined,
@@ -154,6 +127,12 @@ function buildConsolidatedReceivableDocs(
   const activePayments = dataset.payments.filter(
     (pm) => String(pm.status || "").toLowerCase() !== "cancelado"
   );
+  const paymentIndex = buildReceivablePaymentIndex({
+    pedidos: dataset.pedidos,
+    remisiones: dataset.remisiones,
+    facturas: dataset.facturas,
+    payments: dataset.payments,
+  });
 
   const docs: ReceivableDocRow[] = [];
   let docsMissingDueDate = 0;
@@ -173,10 +152,7 @@ function buildConsolidatedReceivableDocs(
       continue;
     }
     const number = String(p.orderNumber || p.number || `PED-${p.id.slice(0, 6)}`);
-    const matchedPayments = activePayments.filter((pm) =>
-      isDocumentPaymentMatch(p.id, number, "pedido", pm)
-    );
-    const paidAmount = matchedPayments.reduce((s, pm) => s + toNumber(pm.amount, 0), 0);
+    const { paidAmount } = paymentIndex.getPedidoPayments(p.id);
     const total = toNumber(p.totalAmount, 0);
     const saldo = Math.max(0, total - paidAmount);
     if (saldo < 1.0) continue;
@@ -212,10 +188,7 @@ function buildConsolidatedReceivableDocs(
     if (status === "cancelada" || status === "cancelado" || status === "facturada") continue;
 
     const number = String(r.remissionNumber || r.number || `REM-${r.id.slice(0, 6)}`);
-    const matchedPayments = activePayments.filter((pm) =>
-      isDocumentPaymentMatch(r.id, number, "remision", pm)
-    );
-    const paidAmount = matchedPayments.reduce((s, pm) => s + toNumber(pm.amount, 0), 0);
+    const { paidAmount } = paymentIndex.getRemisionPayments(r.id);
     const total = toNumber(r.totalAmount, 0);
     const saldo = Math.max(0, total - paidAmount);
     if (saldo < 1.0) continue;
@@ -251,10 +224,7 @@ function buildConsolidatedReceivableDocs(
     if (status === "cancelada" || status === "cancelado") continue;
 
     const number = f.invoiceNumber ? `FAC-${f.invoiceNumber}` : `FAC-${f.id.slice(0, 6)}`;
-    const matchedPayments = activePayments.filter((pm) =>
-      isDocumentPaymentMatch(f.id, String(f.invoiceNumber || ""), "factura", pm)
-    );
-    const paidAmount = matchedPayments.reduce((s, pm) => s + toNumber(pm.amount, 0), 0);
+    const { paidAmount } = paymentIndex.getFacturaPayments(f.id);
     const total = toNumber(f.totalAmount, 0);
     const saldo = Math.max(0, total - paidAmount);
     if (saldo < 1.0) continue;
@@ -381,6 +351,7 @@ function buildConsolidatedReceivableDocs(
     range,
     docsMissingDueDate,
     activePayments,
+    paymentIndex,
   };
 }
 
@@ -494,7 +465,7 @@ export function computeClientReceivableDetail(
   query: { clientId?: string; clientSearch?: string; onlyOverdue?: boolean },
   referenceDate: Date = new Date()
 ): IntelligenceResult<ClientReceivableDetailData> {
-  const { clientGroups, range, docsMissingDueDate, activePayments } =
+  const { clientGroups, range, docsMissingDueDate, paymentIndex } =
     buildConsolidatedReceivableDocs(
       dataset,
       { clientSearch: query.clientSearch, onlyOverdue: query.onlyOverdue },
@@ -509,10 +480,24 @@ export function computeClientReceivableDetail(
     c.documents.filter((d) => d.type !== "anticipo")
   );
 
-  const appliedPayments = activePayments
-    .filter((pm) =>
-      matchedDocs.some((d) => isDocumentPaymentMatch(d.id, d.number, d.type, pm))
-    )
+  const seenPaymentIds = new Set<string>();
+  const matchedRawPayments: ReceivablePaymentRecord[] = [];
+  for (const d of matchedDocs) {
+    const summary =
+      d.type === "pedido"
+        ? paymentIndex.getPedidoPayments(d.id)
+        : d.type === "remision"
+          ? paymentIndex.getRemisionPayments(d.id)
+          : paymentIndex.getFacturaPayments(d.id);
+    for (const pm of summary.payments) {
+      if (!seenPaymentIds.has(pm.id)) {
+        seenPaymentIds.add(pm.id);
+        matchedRawPayments.push(pm);
+      }
+    }
+  }
+
+  const appliedPayments = matchedRawPayments
     .map((pm) => ({
       id: pm.id,
       date: normalizeDateToMexicoISO(pm.date || pm.createdAt),

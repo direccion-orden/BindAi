@@ -23,6 +23,7 @@ import {
   AlertCircle
 } from "lucide-react";
 import Link from "next/link";
+import { buildReceivablePaymentIndex } from "@/lib/intelligence/receivableMatching";
 
 interface Client {
   id: string;
@@ -204,40 +205,12 @@ export default function CuentasCobrarPage() {
   const consolidatedDocs: CuentasCobrarDoc[] = useMemo(() => {
     const list: CuentasCobrarDoc[] = [];
 
-    // Helper for robust payment matching
-    const isDocumentPaymentMatch = (
-      docId: string,
-      docNumber: string,
-      docType: string,
-      pm: any
-    ): boolean => {
-      if (pm.documentType !== docType) return false;
-      if (pm.documentId === docId) return true;
-
-      const cleanDocNum = String(docNumber || "")
-        .replace(/^[A-Z]+-/, "") // remove prefixes like FAC-, REM-, PED-, ANT-
-        .split(" ")[0]
-        .trim();
-
-      const cleanPmDocId = String(pm.documentId || "")
-        .replace(/^hist-doc-/, "")
-        .replace(/^invoice-/, "")
-        .replace(/^remission-/, "")
-        .replace(/^pedido-/, "")
-        .replace(/^order-/, "")
-        .replace(/^[A-Z]+-/, "")
-        .split(" ")[0]
-        .trim();
-
-      const cleanPmDocNum = String(pm.documentNumber || "")
-        .replace(/^[A-Z]+-/, "")
-        .trim();
-
-      if (cleanDocNum && (cleanDocNum === cleanPmDocId || cleanDocNum === cleanPmDocNum)) {
-        return true;
-      }
-      return false;
-    };
+    const paymentIndex = buildReceivablePaymentIndex({
+      pedidos,
+      remisiones,
+      facturas,
+      payments,
+    });
 
     // 1. Pedidos (Activos)
     pedidos.forEach(p => {
@@ -245,8 +218,7 @@ export default function CuentasCobrarPage() {
       // Omit canceled, delivered, remisioned or completed orders to avoid double counting
       if (status !== "cancelado" && status !== "cancelada" && status !== "surtido" && status !== "remisionado" && status !== "facturado" && status !== "pre_facturado" && status !== "completado") {
         const docId = p.id;
-        const activePayments = payments.filter(pm => pm.status !== "cancelado" && isDocumentPaymentMatch(docId, p.orderNumber || p.number || "", "pedido", pm));
-        const paidAmount = activePayments.reduce((sum, pm) => sum + (parseFloat(pm.amount) || pm.amount || 0), 0);
+        const { paidAmount } = paymentIndex.getPedidoPayments(docId);
         const total = parseFloat(p.totalAmount) || p.totalAmount || 0;
         const saldo = Math.max(0, total - paidAmount);
 
@@ -274,8 +246,7 @@ export default function CuentasCobrarPage() {
       // Omit canceled or already invoiced remisiones
       if (status !== "cancelada" && status !== "cancelado" && status !== "facturada") {
         const docId = r.id;
-        const activePayments = payments.filter(pm => pm.status !== "cancelado" && isDocumentPaymentMatch(docId, r.remissionNumber || r.number || "", "remision", pm));
-        const paidAmount = activePayments.reduce((sum, pm) => sum + (parseFloat(pm.amount) || pm.amount || 0), 0);
+        const { paidAmount } = paymentIndex.getRemisionPayments(docId);
         const total = parseFloat(r.totalAmount) || r.totalAmount || 0;
         const saldo = Math.max(0, total - paidAmount);
 
@@ -302,8 +273,7 @@ export default function CuentasCobrarPage() {
       const status = String(f.status || "").trim().toLowerCase();
       if (status !== "cancelada" && status !== "cancelado") {
         const docId = f.id;
-        const activePayments = payments.filter(pm => pm.status !== "cancelado" && isDocumentPaymentMatch(docId, f.invoiceNumber || "", "factura", pm));
-        const paidAmount = activePayments.reduce((sum, pm) => sum + (parseFloat(pm.amount) || pm.amount || 0), 0);
+        const { paidAmount } = paymentIndex.getFacturaPayments(docId);
         const total = parseFloat(f.totalAmount) || f.totalAmount || 0;
         const saldo = Math.max(0, total - paidAmount);
 

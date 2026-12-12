@@ -382,6 +382,45 @@ describe("Accounts Receivable (Módulo C)", () => {
     assert.equal(detail.data.matchedClients[0].documentsCount, 4);
     assert.equal(detail.data.appliedPayments.length, 1);
   });
+
+  it("prevents cross-client folio collisions, resolves F-series invoices, and inherits orderId / facturada remision payments safely", () => {
+    const edgeDataset = {
+      clients: [
+        { id: "cA", legalName: "Cliente Alfa" },
+        { id: "cB", legalName: "Cliente Beta" },
+      ],
+      locations: [{ id: "l1", name: "Sucursal" }],
+      pedidos: [
+        { id: "ord-1", orderNumber: "2777", clientId: "cA", locationId: "l1", status: "remisionado", totalAmount: 790, createdAt: "2026-06-01" },
+      ],
+      remisiones: [
+        // Child remision whose order already holds the payment
+        { id: "rem-A1", remissionNumber: "REM-35959", orderId: "ord-1", clientId: "cA", locationId: "l1", status: "activa", totalAmount: 790, createdAt: "2026-06-02" },
+        // Same numeric folio 35959 on another client must NOT collide with cB
+        { id: "rem-A2", remissionNumber: "REM-35923", clientId: "cA", locationId: "l1", status: "activa", totalAmount: 2768.92, createdAt: "2026-06-03" },
+        { id: "rem-B2", remissionNumber: "35923", clientId: "cB", locationId: "l1", status: "pagada", totalAmount: 2480, createdAt: "2026-06-03" },
+        // Facturada POS remision carrying payment for fac-A1
+        { id: "rem-A-fac", remissionNumber: "REM-36528", posSaleId: "pos-1", invoiceId: "fac-A1", clientId: "cA", locationId: "l1", status: "facturada", totalAmount: 7779, createdAt: "2026-06-04" },
+      ],
+      facturas: [
+        { id: "fac-A1", invoiceNumber: "30184", posSaleId: "pos-1", clientId: "cA", locationId: "l1", status: "timbrada", totalAmount: 7779, createdAt: "2026-06-05" },
+        { id: "fac-B1", invoiceNumber: "F1276", clientId: "cB", locationId: "l1", status: "timbrada", totalAmount: 4176, createdAt: "2026-06-06" },
+      ],
+      payments: [
+        { id: "pm-ord", clientId: "cA", documentType: "pedido", documentId: "ord-1", documentNumber: "2777", amount: 790, date: "2026-06-01" },
+        { id: "pm-b2", clientId: "cB", documentType: "remision", documentId: "rem-B2", documentNumber: "35923", amount: 2480, date: "2026-06-03" },
+        { id: "pm-rem-fac", clientId: "cA", documentType: "remision", documentId: "rem-A-fac", documentNumber: "REM-36528", amount: 7779, date: "2026-06-04" },
+        { id: "pm-fac-b1", clientId: "cB", documentType: "factura", documentId: "hist-doc-1276", documentNumber: "1276", amount: 4176, date: "2026-06-06" },
+      ],
+      anticipos: [],
+    };
+
+    const summary = computeAccountsReceivableSummary(COMPANY_ID, edgeDataset, {}, REF_DATE);
+    // Only rem-A2 (2768.92) should remain unpaid! rem-A1 covered by ord-1, fac-A1 covered by rem-A-fac, fac-B1 covered by hist-doc-1276, rem-B2 covered by pm-b2 without paying rem-A2.
+    assert.equal(summary.data.clients.length, 1);
+    assert.equal(summary.data.clients[0].clientId, "cA");
+    assert.equal(summary.data.clients[0].totalSaldo, 2768.92);
+  });
 });
 
 describe("Accounts Payable (Módulo D)", () => {

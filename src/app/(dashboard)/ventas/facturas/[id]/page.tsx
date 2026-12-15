@@ -14,6 +14,11 @@ import { DocumentPaymentsTab } from "@/components/payments/DocumentPaymentsTab";
 import { FolderOpen } from "lucide-react";
 import { formatClientNumber } from "@/lib/utils/clientNumber";
 import { ClientNameWithNumber } from "@/components/ventas/ClientNameWithNumber";
+import {
+  computeSalesDocumentDisplayTotals,
+  getSafeItemDiscountPercentage,
+  getSafeItemLineTotal,
+} from "@/lib/utils/discountEngine";
 
 export default function FacturaDetallePage({ params: paramsPromise }: { params: Promise<{ id: string }> }) {
   const params = use(paramsPromise);
@@ -311,18 +316,12 @@ export default function FacturaDetallePage({ params: paramsPromise }: { params: 
     }
   };
   
-  const grossSubtotal = factura.items && Array.isArray(factura.items)
-    ? factura.items.reduce((sum: number, item: any) => sum + (item.quantity * item.unitPrice), 0)
-    : 0;
-  const totalDiscount = factura.items && Array.isArray(factura.items)
-    ? factura.items.reduce((sum: number, item: any) => sum + (item.quantity * item.unitPrice * (item.discountPercentage || 0) / 100), 0)
-    : 0;
-
-  const displaySubtotal = factura.subtotal || grossSubtotal;
-  const displayDiscount = factura.totalDiscount || totalDiscount;
-  const taxableSubtotal = displaySubtotal - displayDiscount;
-  const displayTax = factura.tax !== undefined ? factura.tax : (taxableSubtotal * 0.16);
-  const displayTotal = factura.totalAmount !== undefined ? factura.totalAmount : (taxableSubtotal + displayTax);
+  const {
+    displaySubtotal,
+    displayDiscount,
+    displayTax,
+    displayTotal,
+  } = computeSalesDocumentDisplayTotals(factura);
 
   return (
     <div className="flex flex-col space-y-6 max-w-5xl mx-auto pb-10">
@@ -522,12 +521,12 @@ export default function FacturaDetallePage({ params: paramsPromise }: { params: 
                   <div className="text-right flex items-center gap-6 justify-end">
                     <div className="text-slate-500 text-xs font-medium">
                       <span className="font-semibold text-slate-700">{item.quantity}</span> x ${item.unitPrice.toLocaleString('es-MX', {minimumFractionDigits:2})}
-                      {item.discountPercentage > 0 && (
-                        <span className="text-emerald-600 font-medium ml-1.5">(-{item.discountPercentage}%)</span>
+                      {getSafeItemDiscountPercentage(item.discountPercentage) > 0 && (
+                        <span className="text-emerald-600 font-medium ml-1.5">(-{getSafeItemDiscountPercentage(item.discountPercentage).toFixed(2).replace(/\.00$/, "")}%)</span>
                       )}
                     </div>
                     <div className="font-bold text-slate-950 min-w-[100px] text-base">
-                      ${(item.quantity * item.unitPrice * (1 - item.discountPercentage / 100)).toLocaleString('es-MX', {minimumFractionDigits:2})}
+                      ${getSafeItemLineTotal(item).toLocaleString('es-MX', {minimumFractionDigits:2})}
                     </div>
                   </div>
                 </div>

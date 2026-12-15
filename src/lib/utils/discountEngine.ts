@@ -408,3 +408,84 @@ export function distributeDiscountAndTax<T extends DistributeItemInput>(
     };
   });
 }
+
+/**
+ * Sanitizes a line-item discount percentage. Legacy ERP migrations sometimes stored
+ * scaled amounts (> 100) in `discountPercentage`, which would otherwise produce
+ * negative line totals and multi-million peso discounts in the UI.
+ */
+export function getSafeItemDiscountPercentage(discountPercentage: unknown): number {
+  const pct = Number(discountPercentage);
+  if (!Number.isFinite(pct) || pct <= 0 || pct > 100) return 0;
+  return pct;
+}
+
+export function getSafeItemLineTotal(item: {
+  quantity?: unknown;
+  unitPrice?: unknown;
+  discountPercentage?: unknown;
+}): number {
+  const qty = Number(item.quantity) || 0;
+  const price = Number(item.unitPrice) || 0;
+  const pct = getSafeItemDiscountPercentage(item.discountPercentage);
+  return Math.round((qty * price * (1 - pct / 100) + Number.EPSILON) * 100) / 100;
+}
+
+/**
+ * Computes display totals for sales documents (`remisiones`, `facturas`) while guarding
+ * against corrupted legacy `discountPercentage > 100` values and net-already-stored subtotals.
+ */
+export function computeSalesDocumentDisplayTotals(doc: {
+  items?: Array<{ quantity?: unknown; unitPrice?: unknown; discountPercentage?: unknown }>;
+  subtotal?: unknown;
+  totalDiscount?: unknown;
+  tax?: unknown;
+  totalAmount?: unknown;
+}) {
+  const items = Array.isArray(doc.items) ? doc.items : [];
+  const grossSubtotal = items.reduce(
+    (sum, item) => sum + (Number(item.quantity) || 0) * (Number(item.unitPrice) || 0),
+    0
+  );
+  const safeItemDiscount = items.reduce((sum, item) => {
+    const pct = getSafeItemDiscountPercentage(item.discountPercentage);
+    return sum + (Number(item.quantity) || 0) * (Number(item.unitPrice) || 0) * (pct / 100);
+  }, 0);
+
+  const hasStoredSubtotal = doc.subtotal !== undefined && doc.subtotal !== null;
+  const displaySubtotal = hasStoredSubtotal ? Number(doc.subtotal) || 0 : grossSubtotal;
+  const hasExplicitDiscount = doc.totalDiscount !== undefined && doc.totalDiscount !== null;
+
+  let displayDiscount = hasExplicitDiscount ? Number(doc.totalDiscount) || 0 : safeItemDiscount;
+
+  // If subtotal + tax already equals totalAmount, stored subtotal is already net;
+  // do not display a synthetic item-level discount unless explicitly saved in totalDiscount.
+  if (
+    !hasExplicitDiscount &&
+    hasStoredSubtotal &&
+    doc.totalAmount !== undefined &&
+    doc.totalAmount !== null
+  ) {
+    const storedTax =
+      doc.tax !== undefined && doc.tax !== null ? Number(doc.tax) || 0 : displaySubtotal * 0.16;
+    const storedTotal = Number(doc.totalAmount) || 0;
+    if (Math.abs(displaySubtotal + storedTax - storedTotal) < 0.05) {
+      displayDiscount = 0;
+    }
+  }
+
+  const taxableSubtotal = Math.max(0, displaySubtotal - displayDiscount);
+  const displayTax =
+    doc.tax !== undefined && doc.tax !== null ? Number(doc.tax) || 0 : taxableSubtotal * 0.16;
+  const displayTotal =
+    doc.totalAmount !== undefined && doc.totalAmount !== null
+      ? Number(doc.totalAmount) || 0
+      : taxableSubtotal + displayTax;
+
+  return {
+    displaySubtotal,
+    displayDiscount,
+    displayTax,
+    displayTotal,
+  };
+}

@@ -15,6 +15,11 @@ import {
   normalizeDateToMexicoISO,
   resolvePeriodRange,
 } from "../index";
+import {
+  computeSalesDocumentDisplayTotals,
+  getSafeItemDiscountPercentage,
+  getSafeItemLineTotal,
+} from "../../utils/discountEngine";
 
 const REF_DATE = new Date("2026-06-15T18:00:00Z"); // 2026-06-15 12:00 America/Mexico_City
 const COMPANY_ID = "0cb93750-138e-4b7d-832e-3a37b95c5093";
@@ -460,5 +465,42 @@ describe("Accounts Payable (Módulo D)", () => {
     const detail = computeProviderPayableDetail(COMPANY_ID, dataset, { vendorSearch: "ADN900101XXX" }, REF_DATE);
     assert.equal(detail.data.matchedProviders.length, 1);
     assert.equal(detail.data.matchedProviders[0].documentsCount, 4);
+  });
+});
+
+describe("Sales Document Display Totals", () => {
+  it("ignores corrupted legacy discountPercentage > 100 and net-stored subtotal mismatches", () => {
+    const legacyRemision = {
+      subtotal: 15645.477499,
+      tax: 2503.276399,
+      totalAmount: 18148.76,
+      items: [
+        { quantity: 1, unitPrice: 802, discountPercentage: 23670 },
+        { quantity: 1, unitPrice: 1800, discountPercentage: 27000 },
+        { quantity: 1, unitPrice: 802, discountPercentage: 15 },
+      ],
+    };
+
+    const res = computeSalesDocumentDisplayTotals(legacyRemision);
+    assert.equal(res.displayDiscount, 0);
+    assert.equal(res.displaySubtotal, 15645.477499);
+    assert.equal(res.displayTotal, 18148.76);
+    assert.equal(getSafeItemDiscountPercentage(27000), 0);
+    assert.equal(getSafeItemDiscountPercentage(15), 15);
+    assert.equal(getSafeItemLineTotal({ quantity: 1, unitPrice: 1800, discountPercentage: 27000 }), 1800);
+    assert.equal(getSafeItemLineTotal({ quantity: 1, unitPrice: 802, discountPercentage: 15 }), 681.7);
+  });
+
+  it("preserves valid explicit discounts on non-migrated documents", () => {
+    const res = computeSalesDocumentDisplayTotals({
+      subtotal: 1000,
+      totalDiscount: 200,
+      tax: 128,
+      totalAmount: 928,
+      items: [{ quantity: 1, unitPrice: 1000, discountPercentage: 20 }],
+    });
+    assert.equal(res.displayDiscount, 200);
+    assert.equal(res.displayTax, 128);
+    assert.equal(res.displayTotal, 928);
   });
 });

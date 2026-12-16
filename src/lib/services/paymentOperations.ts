@@ -1,5 +1,8 @@
-import { doc, getDoc, updateDoc, increment, collection, query, where, getDocs, addDoc } from "firebase/firestore";
+import { doc, getDoc, updateDoc, increment, collection, query, where, getDocs, addDoc, deleteField } from "firebase/firestore";
 import { db } from "@/lib/firebase/client";
+import { isAnticipoApplicationPayment } from "@/lib/utils/paymentFilters";
+
+export { isAnticipoApplicationPayment };
 
 export async function cancelPaymentOperation(companyId: string, paymentId: string, documentId: string, documentType: string) {
   const paymentRef = doc(db, "companies", companyId, "payments", paymentId);
@@ -57,12 +60,14 @@ export async function cancelPaymentOperation(companyId: string, paymentId: strin
       };
       const totalAmount = docData.totalAmount || 0;
 
-      // Revert status from pagada to its previous state
-      if (docData.status === "pagada" && newPaidAmount < totalAmount - 0.01) {
+      // Revert status from pagada/pagado to its previous state
+      if ((docData.status === "pagada" || docData.status === "pagado") && newPaidAmount < totalAmount - 0.01) {
         if (documentType === "factura") {
           updates.status = docData.facturamaUuid || docData.facturamaId ? "timbrada" : "por_timbrar";
         } else if (documentType === "remision") {
           updates.status = docData.invoiceNumber || docData.invoiceId || docData.invoiceUuid ? "facturada" : "activa";
+        } else if (documentType === "pedido") {
+          updates.status = "por_surtir";
         }
       }
       await updateDoc(docRef, updates);
@@ -97,7 +102,7 @@ export async function cancelPaymentOperation(companyId: string, paymentId: strin
   }
 
   // 5. If it was an Anticipo application, revert the balance on the Anticipo document
-  if (payment.method === "Anticipo" || (payment.reference && payment.reference.toLowerCase().includes("anticipo"))) {
+  if (isAnticipoApplicationPayment(payment)) {
     let anticipoId = payment.anticipoId;
     
     // Fallback: If anticipoId is missing, try to find it by folio from reference (e.g., "ANT-0111")
@@ -343,7 +348,7 @@ export async function editPaymentOperation(
   }
 
   // 5. If it was an Anticipo, re-apply the new balance
-  if (originalPayment.method === "Anticipo" || (originalPayment.reference && originalPayment.reference.toLowerCase().includes("anticipo"))) {
+  if (isAnticipoApplicationPayment(originalPayment)) {
     let anticipoId = originalPayment.anticipoId;
     if (!anticipoId && originalPayment.reference) {
       const match = originalPayment.reference.match(/ANT-(\d+)/i);
@@ -381,4 +386,174 @@ export async function editPaymentOperation(
       }
     }
   }
+}
+
+export async function getActivePaymentsForDocument(companyId: string, documentId: string) {
+  const snap = await getDocs(
+    query(collection(db, "companies", companyId, "payments"), where("documentId", "==", documentId))
+  );
+  const activeDocs = snap.docs.filter((d) => {
+    const st = String(d.data().status || "").trim().toLowerCase();
+    return st !== "cancelado" && st !== "cancelada" && st !== "cancelled";
+  });
+  const totalAmount = activeDocs.reduce((sum, d) => sum + (Number(d.data().amount) || 0), 0);
+  return { activeDocs, totalAmount };
+}
+
+/**
+ * Cancels every active payment linked directly to a document (reverting anticipos and journal entries).
+ */
+export async function cancelActivePaymentsForDocument(
+  companyId: string,
+  documentId: string,
+  documentType: "pedido" | "remision" | "factura"
+) {
+  const { activeDocs } = await getActivePaymentsForDocument(companyId, documentId);
+  for (const pDoc of activeDocs) {
+    await cancelPaymentOperation(companyId, pDoc.id, documentId, documentType);
+  }
+  return activeDocs.length;
+}
+
+/**
+ * Confirms document cancellation, warning the user when active payments will be cancelled/reverted.
+ */
+export async function confirmCancelWithActivePayments(
+  companyId: string,
+  documentId: string,
+  baseMessage: string,
+  hasOriginOrder: boolean = false
+): Promise<boolean> {
+  if (!hasOriginOrder) {
+    const { activeDocs, totalAmount } = await getActivePaymentsForDocument(companyId, documentId);
+    if (activeDocs.length > 0 && totalAmount > 0) {
+      return window.confirm(
+        `${baseMessage}\n\n⚠️ Este documento tiene ${activeDocs.length} pago(s) activo(s) por $${totalAmount.toLocaleString("es-MX", { minimumFractionDigits: 2 })}. Al cancelar, esos pagos se cancelarán (o sus anticipos regresarán a pendiente) para no dejar saldos fantasma.`
+      );
+    }
+  }
+  return window.confirm(baseMessage);
+}
+
+async function reconcileOriginOrderAfterChildCancel(
+  companyId: string,
+  childDocumentId: string,
+  targetOrderDocRef: any,
+  targetOrderData: Record<string, any>,
+  childLinkField: "remissionId" | "invoiceId"
+) {
+  const finalTargetOrderId = targetOrderDocRef.id;
+  const paymentsRef = collection(db, "companies", companyId, "payments");
+  const [snapChildPayments, snapOrderPayments] = await Promise.all([
+    getDocs(query(paymentsRef, where("documentId", "==", childDocumentId))),
+    getDocs(query(paymentsRef, where("orderId", "==", finalTargetOrderId)))
+  ]);
+
+  const paymentDocsMap = new Map<string, any>();
+  snapChildPayments.docs.forEach((d) => paymentDocsMap.set(d.id, d));
+  snapOrderPayments.docs.forEach((d) => paymentDocsMap.set(d.id, d));
+
+  let activePaymentsSum = 0;
+  for (const pDoc of paymentDocsMap.values()) {
+    const pData = pDoc.data();
+    const st = String(pData.status || "").trim().toLowerCase();
+    if (st !== "cancelado" && st !== "cancelada" && st !== "cancelled") {
+      activePaymentsSum += Number(pData.amount) || 0;
+      if (pData.documentId === childDocumentId) {
+        await updateDoc(pDoc.ref, {
+          documentId: finalTargetOrderId,
+          documentType: "pedido",
+          ...(targetOrderData.orderNumber ? { documentNumber: targetOrderData.orderNumber } : {}),
+          updatedAt: new Date().toISOString()
+        });
+      }
+    }
+  }
+
+  const orderTotal = Number(targetOrderData.totalAmount) || 0;
+  const newOrderStatus =
+    activePaymentsSum >= orderTotal - 0.01 && orderTotal > 0 ? "pagado" : "por_surtir";
+
+  await updateDoc(targetOrderDocRef, {
+    status: newOrderStatus,
+    paidAmount: activePaymentsSum,
+    [childLinkField]: deleteField(),
+    updatedAt: new Date().toISOString()
+  });
+}
+
+/**
+ * Reconciles order status and payments when cancelling a remision.
+ * If the remision came from an order, active payments return to the origin order;
+ * otherwise active payments on the direct remision are cancelled cleanly.
+ */
+export async function reconcileRemissionCancellation(
+  companyId: string,
+  remissionId: string,
+  remData: Record<string, any>
+) {
+  const orderId = remData.orderId || remData.idPedido;
+  const orderNumber = remData.orderNumber;
+  let targetOrderDocRef: any = null;
+  let targetOrderData: any = null;
+
+  if (orderId) {
+    const orderRef = doc(db, "companies", companyId, "pedidos", orderId);
+    const orderSnap = await getDoc(orderRef);
+    if (orderSnap.exists()) {
+      targetOrderDocRef = orderRef;
+      targetOrderData = orderSnap.data();
+    }
+  }
+
+  if (!targetOrderDocRef && orderNumber) {
+    const qSnap = await getDocs(
+      query(collection(db, "companies", companyId, "pedidos"), where("orderNumber", "==", orderNumber))
+    );
+    if (!qSnap.empty) {
+      targetOrderDocRef = qSnap.docs[0].ref;
+      targetOrderData = qSnap.docs[0].data();
+    }
+  }
+
+  if (targetOrderDocRef && targetOrderData) {
+    await reconcileOriginOrderAfterChildCancel(
+      companyId,
+      remissionId,
+      targetOrderDocRef,
+      targetOrderData,
+      "remissionId"
+    );
+    return;
+  }
+
+  // Direct remision without origin order: cancel active payments so no phantom credit stays on client
+  await cancelActivePaymentsForDocument(companyId, remissionId, "remision");
+}
+
+/**
+ * Reconciles payments and origin order when cancelling a direct factura (no linked remisiones).
+ * If linked to an origin order, returns active payments to that order; otherwise cancels them.
+ */
+export async function reconcileDirectInvoiceCancellation(
+  companyId: string,
+  facturaId: string,
+  orderId?: string | null
+) {
+  if (orderId) {
+    const orderRef = doc(db, "companies", companyId, "pedidos", orderId);
+    const orderSnap = await getDoc(orderRef);
+    if (orderSnap.exists()) {
+      await reconcileOriginOrderAfterChildCancel(
+        companyId,
+        facturaId,
+        orderRef,
+        orderSnap.data(),
+        "invoiceId"
+      );
+      return;
+    }
+  }
+
+  await cancelActivePaymentsForDocument(companyId, facturaId, "factura");
 }

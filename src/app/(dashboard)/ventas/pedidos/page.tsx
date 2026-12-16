@@ -12,6 +12,10 @@ import { Input } from "@/components/ui/input";
 import Link from "next/link";
 import { formatClientWithNumber } from "@/lib/utils/clientNumber";
 import { ClientNameWithNumber } from "@/components/ventas/ClientNameWithNumber";
+import {
+  cancelActivePaymentsForDocument,
+  confirmCancelWithActivePayments,
+} from "@/lib/services/paymentOperations";
 
 interface Order {
   id: string;
@@ -87,9 +91,14 @@ export default function PedidosPage() {
 
   const handleCancelOrder = async (orderId: string) => {
     if (!companyId) return;
-    const confirm = window.confirm("¿Estás seguro de que deseas cancelar este pedido?");
-    if (!confirm) return;
+    const confirmed = await confirmCancelWithActivePayments(
+      companyId,
+      orderId,
+      "¿Estás seguro de que deseas cancelar este pedido?"
+    );
+    if (!confirmed) return;
     try {
+      await cancelActivePaymentsForDocument(companyId, orderId, "pedido");
       const orderRef = doc(db, "companies", companyId, "pedidos", orderId);
       const orderSnap = await getDoc(orderRef);
       if (orderSnap.exists()) {

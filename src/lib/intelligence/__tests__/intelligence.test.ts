@@ -20,6 +20,8 @@ import {
   getSafeItemDiscountPercentage,
   getSafeItemLineTotal,
 } from "../../utils/discountEngine";
+import { isAnticipoApplicationPayment } from "../../utils/paymentFilters";
+import { detectClientPaymentAnomalies } from "../receivableMatching";
 
 const REF_DATE = new Date("2026-06-15T18:00:00Z"); // 2026-06-15 12:00 America/Mexico_City
 const COMPANY_ID = "0cb93750-138e-4b7d-832e-3a37b95c5093";
@@ -502,5 +504,66 @@ describe("Sales Document Display Totals", () => {
     assert.equal(res.displayDiscount, 200);
     assert.equal(res.displayTax, 128);
     assert.equal(res.displayTotal, 928);
+  });
+});
+
+describe("Anticipo Application Filter & Client Payment Anomalies", () => {
+  it("identifies anticipo application payments reliably regardless of reference string", () => {
+    assert.equal(
+      isAnticipoApplicationPayment({ anticipoId: "ant-1", method: "Transferencia", reference: "Abono manual" }),
+      true
+    );
+    assert.equal(
+      isAnticipoApplicationPayment({ method: "Anticipo", reference: "Factura 123" }),
+      true
+    );
+    assert.equal(
+      isAnticipoApplicationPayment({ method: "Efectivo", originalMethod: "Anticipo", reference: "Nota 45" }),
+      true
+    );
+    assert.equal(
+      isAnticipoApplicationPayment({ method: "Transferencia", reference: "Aplicacion de Anticipo ANT-001" }),
+      true
+    );
+    assert.equal(
+      isAnticipoApplicationPayment({ method: "Transferencia", originalMethod: "Transferencia", reference: "SPEI 98765" }),
+      false
+    );
+    assert.equal(isAnticipoApplicationPayment(null), false);
+  });
+
+  it("detects orphan payments on cancelled/missing docs and overpayments > $1", () => {
+    const anomalies = detectClientPaymentAnomalies({
+      pedidos: [
+        { id: "ped-ok", clientId: "cli-clean", orderNumber: "PED-100", status: "pagado", totalAmount: 500 },
+        { id: "ped-cancel", clientId: "cli-orphan", orderNumber: "PED-200", status: "cancelado", totalAmount: 800 },
+      ],
+      remisiones: [
+        { id: "rem-over", clientId: "cli-over", remissionNumber: "REM-300", status: "pagada", totalAmount: 1000 },
+      ],
+      facturas: [],
+      payments: [
+        { id: "pm-1", clientId: "cli-clean", documentId: "ped-ok", documentType: "pedido", amount: 500, status: "completado" },
+        { id: "pm-cancel-ignored", clientId: "cli-clean", documentId: "ped-ok", documentType: "pedido", amount: 500, status: "cancelado" },
+        { id: "pm-orphan-cancelled", clientId: "cli-orphan", documentId: "ped-cancel", documentType: "pedido", documentNumber: "PED-200", amount: 800, status: "completado" },
+        { id: "pm-orphan-missing", clientId: "cli-orphan", documentId: "ped-deleted", documentType: "pedido", documentNumber: "PED-999", amount: 250, status: "completado" },
+        { id: "pm-over-1", clientId: "cli-over", documentId: "rem-over", documentType: "remision", amount: 700, status: "completado" },
+        { id: "pm-over-2", clientId: "cli-over", documentId: "rem-over", documentType: "remision", amount: 550, status: "completado" },
+      ],
+    });
+
+    assert.equal(anomalies.has("cli-clean"), false);
+
+    const orphanEntry = anomalies.get("cli-orphan");
+    assert.ok(orphanEntry);
+    assert.equal(orphanEntry.orphanPaymentsCount, 2);
+    assert.equal(orphanEntry.orphanPaymentsTotal, 1050);
+    assert.equal(orphanEntry.overpaidDocsCount, 0);
+
+    const overEntry = anomalies.get("cli-over");
+    assert.ok(overEntry);
+    assert.equal(overEntry.orphanPaymentsCount, 0);
+    assert.equal(overEntry.overpaidDocsCount, 1);
+    assert.equal(overEntry.overpaidTotal, 250);
   });
 });

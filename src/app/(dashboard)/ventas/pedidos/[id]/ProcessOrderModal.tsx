@@ -153,7 +153,102 @@ export function ProcessOrderModal({
     return name.includes(queryText) || rfc.includes(queryText);
   });
 
+  const ensureOrderNotAlreadyConverted = async (targetKind: "remision" | "factura") => {
+    const orderSnap = await getDoc(doc(db, "companies", companyId, "pedidos", order.id));
+    if (!orderSnap.exists()) {
+      throw new Error("El pedido ya no existe.");
+    }
+    const latestStatus = String(orderSnap.data().status || "").trim().toLowerCase();
+    if (
+      latestStatus === "remisionado" ||
+      latestStatus === "facturado" ||
+      latestStatus === "pre_facturado" ||
+      latestStatus === "cancelado"
+    ) {
+      throw new Error(`Este pedido ya está en estatus "${latestStatus}" y no puede volver a procesarse.`);
+    }
+
+    if (targetKind === "remision") {
+      const remSnap = await getDocs(
+        query(collection(db, "companies", companyId, "remisiones"), where("orderId", "==", order.id))
+      );
+      const activeRem = remSnap.docs.find((d) => {
+        const st = String(d.data().status || "").trim().toLowerCase();
+        return st !== "cancelada" && st !== "cancelado";
+      });
+      if (activeRem) {
+        throw new Error(
+          `Ya existe una remisión activa (${activeRem.data().remissionNumber || activeRem.id}) ligada a este pedido.`
+        );
+      }
+    } else {
+      const facSnap = await getDocs(
+        query(collection(db, "companies", companyId, "facturas"), where("orderId", "==", order.id))
+      );
+      const activeFac = facSnap.docs.find((d) => {
+        const st = String(d.data().status || "").trim().toLowerCase();
+        return st !== "cancelada" && st !== "cancelado";
+      });
+      if (activeFac) {
+        throw new Error(
+          `Ya existe una factura activa (${activeFac.data().invoiceNumber || activeFac.id}) ligada a este pedido.`
+        );
+      }
+    }
+  };
+
+  const migrateOrderPaymentsToTarget = async (
+    targetId: string,
+    targetType: "remision" | "factura",
+    targetNumber: string,
+    documentDate: string,
+    targetClientId: string | null
+  ): Promise<number> => {
+    let totalPaid = 0;
+    try {
+      const paymentsRef = collection(db, "companies", companyId, "payments");
+      const queries = [
+        getDocs(query(paymentsRef, where("documentId", "==", order.id), where("documentType", "==", "pedido"))),
+      ];
+      if (order.orderNumber) {
+        queries.push(
+          getDocs(query(paymentsRef, where("documentNumber", "==", order.orderNumber), where("documentType", "==", "pedido")))
+        );
+      }
+      const snaps = await Promise.all(queries);
+      const seenDocs = new Map<string, any>();
+      for (const snap of snaps) {
+        for (const pDoc of snap.docs) {
+          seenDocs.set(pDoc.id, pDoc);
+        }
+      }
+
+      for (const pDoc of seenDocs.values()) {
+        const pData = pDoc.data();
+        const st = String(pData.status || "").trim().toLowerCase();
+        if (st === "cancelado" || st === "cancelada" || st === "cancelled") continue;
+        // Skip orderNumber fallback collisions belonging to another client
+        if (order.clientId && pData.clientId && pData.documentId !== order.id && pData.clientId !== order.clientId) {
+          continue;
+        }
+        totalPaid += Number(pData.amount) || 0;
+        await updateDoc(pDoc.ref, {
+          documentId: targetId,
+          documentType: targetType,
+          documentNumber: targetNumber,
+          documentDate,
+          orderId: order.id,
+          ...(targetClientId && pData.clientId !== targetClientId ? { clientId: targetClientId } : {}),
+        });
+      }
+    } catch (payErr) {
+      console.error("Error updating related payments:", payErr);
+    }
+    return totalPaid;
+  };
+
   const handleProcess = async () => {
+    if (loading) return;
     setLoading(true);
     try {
       if (actionType === "remision") {
@@ -177,6 +272,7 @@ export function ProcessOrderModal({
   };
 
   const processRemission = async () => {
+    await ensureOrderNotAlreadyConverted("remision");
     const remId = crypto.randomUUID();
     const remNumber = await getNextSequence(companyId, 'remisiones');
 
@@ -207,28 +303,13 @@ export function ProcessOrderModal({
     const appliedISO = new Date(`${appliedDate}T${hours}:${minutes}:${seconds}.${milliseconds}`).toISOString();
 
     // 2.5 Relate existing payments to the new remission and calculate total paid
-    let totalPaidFromPayments = 0;
-    try {
-      const paymentsQuery = query(
-        collection(db, "companies", companyId, "payments"),
-        where("documentId", "==", order.id),
-        where("documentType", "==", "pedido")
-      );
-      const paymentsSnap = await getDocs(paymentsQuery);
-      for (const pDoc of paymentsSnap.docs) {
-        const pData = pDoc.data();
-        totalPaidFromPayments += (pData.amount || 0);
-        await updateDoc(pDoc.ref, {
-          documentId: remId,
-          documentType: "remision",
-          documentNumber: remNumber,
-          documentDate: appliedISO,
-          orderId: order.id // Mantener referencia al pedido original
-        });
-      }
-    } catch (payErr) {
-      console.error("Error updating related payments:", payErr);
-    }
+    const totalPaidFromPayments = await migrateOrderPaymentsToTarget(
+      remId,
+      "remision",
+      remNumber,
+      appliedISO,
+      order.clientId || null
+    );
 
     // Final paid amount should be the maximum between the order's reported paid amount and the sum of payments found
     const finalPaidAmount = Math.max(order.paidAmount || 0, totalPaidFromPayments);
@@ -418,33 +499,20 @@ export function ProcessOrderModal({
   };
 
   const processPreFactura = async () => {
+    await ensureOrderNotAlreadyConverted("factura");
     const payload = await buildFacturamaPayload();
     const invId = crypto.randomUUID();
     const invNumber = await getNextSequence(companyId, 'facturas');
 
     // 2.5 Relate existing payments to the new pre-invoice and calculate total paid
-    let totalPaidFromPayments = 0;
-    try {
-      const paymentsQuery = query(
-        collection(db, "companies", companyId, "payments"),
-        where("documentId", "==", order.id),
-        where("documentType", "==", "pedido")
-      );
-      const paymentsSnap = await getDocs(paymentsQuery);
-      for (const pDoc of paymentsSnap.docs) {
-        const pData = pDoc.data();
-        totalPaidFromPayments += (pData.amount || 0);
-        await updateDoc(pDoc.ref, {
-          documentId: invId,
-          documentType: "factura",
-          documentNumber: invNumber,
-          documentDate: new Date().toISOString(),
-          orderId: order.id
-        });
-      }
-    } catch (payErr) {
-      console.error("Error updating related payments for pre-invoice:", payErr);
-    }
+    const targetClientId = selectedClientId || order.clientId || null;
+    const totalPaidFromPayments = await migrateOrderPaymentsToTarget(
+      invId,
+      "factura",
+      invNumber,
+      new Date().toISOString(),
+      targetClientId
+    );
 
     const finalPaidAmount = Math.max(order.paidAmount || 0, totalPaidFromPayments);
 
@@ -480,6 +548,7 @@ export function ProcessOrderModal({
   };
 
   const processFactura = async () => {
+    await ensureOrderNotAlreadyConverted("factura");
     const payload = await buildFacturamaPayload();
     const result = await createCfdi(payload);
 
@@ -491,28 +560,14 @@ export function ProcessOrderModal({
       const facturamaUuid = result.data?.Complement?.TaxStamp?.Uuid || result.data?.Uuid || result.data?.uuid || null;
 
       // 2.5 Relate existing payments to the new invoice and calculate total paid
-      let totalPaidFromPayments = 0;
-      try {
-        const paymentsQuery = query(
-          collection(db, "companies", companyId, "payments"),
-          where("documentId", "==", order.id),
-          where("documentType", "==", "pedido")
-        );
-        const paymentsSnap = await getDocs(paymentsQuery);
-        for (const pDoc of paymentsSnap.docs) {
-          const pData = pDoc.data();
-          totalPaidFromPayments += (pData.amount || 0);
-          await updateDoc(pDoc.ref, {
-            documentId: invId,
-            documentType: "factura",
-            documentNumber: invNumber,
-            documentDate: new Date().toISOString(),
-            orderId: order.id
-          });
-        }
-      } catch (payErr) {
-        console.error("Error updating related payments for invoice:", payErr);
-      }
+      const targetClientId = selectedClientId || order.clientId || null;
+      const totalPaidFromPayments = await migrateOrderPaymentsToTarget(
+        invId,
+        "factura",
+        invNumber,
+        new Date().toISOString(),
+        targetClientId
+      );
 
       const finalPaidAmount = Math.max(order.paidAmount || 0, totalPaidFromPayments);
 

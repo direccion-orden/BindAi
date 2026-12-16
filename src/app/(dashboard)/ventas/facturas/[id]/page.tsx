@@ -19,6 +19,7 @@ import {
   getSafeItemDiscountPercentage,
   getSafeItemLineTotal,
 } from "@/lib/utils/discountEngine";
+import { reconcileDirectInvoiceCancellation } from "@/lib/services/paymentOperations";
 
 export default function FacturaDetallePage({ params: paramsPromise }: { params: Promise<{ id: string }> }) {
   const params = use(paramsPromise);
@@ -177,13 +178,6 @@ export default function FacturaDetallePage({ params: paramsPromise }: { params: 
           cancelMotive: cancelMotive
         });
         
-        if (factura.orderId) {
-          await updateDoc(doc(db, "companies", companyId, "pedidos", factura.orderId), {
-            status: "por_surtir",
-            invoiceId: deleteField()
-          });
-        }
-
         // Revert linked remisiones from "facturada" back to "activa" or "pagada"
         const remsToUpdateMap = new Map<string, any>();
 
@@ -234,6 +228,18 @@ export default function FacturaDetallePage({ params: paramsPromise }: { params: 
             invoiceUuid: deleteField(),
             invoiceDate: deleteField()
           });
+        }
+
+        if (remsToUpdateMap.size > 0) {
+          if (factura.orderId) {
+            await updateDoc(doc(db, "companies", companyId, "pedidos", factura.orderId), {
+              status: "por_surtir",
+              invoiceId: deleteField()
+            });
+          }
+        } else {
+          // Direct invoice (with or without origin order): return payments to order or cancel them cleanly
+          await reconcileDirectInvoiceCancellation(companyId, factura.id, factura.orderId);
         }
         
         alert("Factura cancelada exitosamente.");

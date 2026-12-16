@@ -23,6 +23,7 @@ import {
   DollarSign,
 } from "lucide-react";
 import { useAuth } from "@/context/AuthContext";
+import { isAnticipoApplicationPayment } from "@/lib/utils/paymentFilters";
 
 interface ErpClient {
   id: string;
@@ -305,8 +306,7 @@ export default function EstadoCuentaPage() {
         }
 
         // Exclude payments that are applications of anticipos to avoid double-counting
-        const refLower = (d.reference || "").toLowerCase();
-        if (refLower.includes("anticipo")) {
+        if (isAnticipoApplicationPayment(d)) {
           return;
         }
 

@@ -20,10 +20,15 @@ import {
   Package,
   Calendar,
   CheckCircle2,
-  AlertCircle
+  AlertCircle,
+  AlertTriangle
 } from "lucide-react";
 import Link from "next/link";
-import { buildReceivablePaymentIndex } from "@/lib/intelligence/receivableMatching";
+import {
+  buildReceivablePaymentIndex,
+  detectClientPaymentAnomalies,
+  type ClientPaymentAnomaly
+} from "@/lib/intelligence/receivableMatching";
 
 interface Client {
   id: string;
@@ -56,6 +61,7 @@ interface ClientDebt {
   totalPagos: number;
   totalSaldo: number;
   documents: CuentasCobrarDoc[];
+  anomaly?: ClientPaymentAnomaly;
 }
 
 export default function CuentasCobrarPage() {
@@ -77,6 +83,7 @@ export default function CuentasCobrarPage() {
   const [dateFilterOption, setDateFilterOption] = useState("all");
   const [dateFrom, setDateFrom] = useState("");
   const [dateTo, setDateTo] = useState("");
+  const [onlyWithAnomalies, setOnlyWithAnomalies] = useState(false);
   const [expandedClients, setExpandedClients] = useState<Record<string, boolean>>({});
 
   // Date utilities
@@ -340,6 +347,11 @@ export default function CuentasCobrarPage() {
   }, [pedidos, remisiones, facturas, anticipos, payments, sucursalFilter, dateFrom, dateTo, locations]);
 
   // Group by client and sum up totals
+  const paymentAnomalies = useMemo(
+    () => detectClientPaymentAnomalies({ pedidos, remisiones, facturas, payments }),
+    [pedidos, remisiones, facturas, payments]
+  );
+
   const clientDebts: ClientDebt[] = useMemo(() => {
     const clientsMap: Record<string, CuentasCobrarDoc[]> = {};
 
@@ -352,6 +364,14 @@ export default function CuentasCobrarPage() {
       clientsMap[cId].push(doc);
     });
 
+    if (onlyWithAnomalies) {
+      paymentAnomalies.forEach((_, cId) => {
+        if (!clientsMap[cId]) {
+          clientsMap[cId] = [];
+        }
+      });
+    }
+
     const list: ClientDebt[] = [];
     Object.entries(clientsMap).forEach(([clientId, docs]) => {
       const client = clients.find(c => c.id === clientId);
@@ -360,6 +380,7 @@ export default function CuentasCobrarPage() {
       const totalMonto = docs.reduce((sum, d) => sum + (d.type === "anticipo" ? 0 : d.monto), 0);
       const totalPagos = docs.reduce((sum, d) => sum + (d.type === "anticipo" ? d.pagos : d.pagos), 0);
       const totalSaldo = docs.reduce((sum, d) => sum + d.saldo, 0);
+      const anomaly = paymentAnomalies.get(clientId);
 
       list.push({
         clientId,
@@ -367,7 +388,8 @@ export default function CuentasCobrarPage() {
         totalMonto,
         totalPagos,
         totalSaldo,
-        documents: docs.sort((a, b) => b.date.localeCompare(a.date))
+        documents: docs.sort((a, b) => b.date.localeCompare(a.date)),
+        anomaly
       });
     });
 
@@ -375,11 +397,14 @@ export default function CuentasCobrarPage() {
     return list
       .filter(item => {
         const matchesClient = item.clientName.toLowerCase().includes(searchTerm.toLowerCase());
+        if (onlyWithAnomalies) {
+          return matchesClient && Boolean(item.anomaly);
+        }
         // Only show client if they match search AND have a significant remaining debt/credit (at least $1.00)
         return matchesClient && Math.abs(item.totalSaldo) >= 1.00;
       })
       .sort((a, b) => a.clientName.localeCompare(b.clientName, "es"));
-  }, [consolidatedDocs, clients, searchTerm]);
+  }, [consolidatedDocs, clients, searchTerm, paymentAnomalies, onlyWithAnomalies]);
 
   // KPI Calculations
   const kpis = useMemo(() => {
@@ -1004,6 +1029,34 @@ export default function CuentasCobrarPage() {
         </div>
       </div>
 
+      {paymentAnomalies.size > 0 && (
+        <div className="bg-amber-50 border border-amber-200 rounded-xl px-4 py-3 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
+          <div className="flex items-start sm:items-center gap-2.5 text-amber-900 text-sm">
+            <AlertTriangle className="w-5 h-5 text-amber-600 shrink-0 mt-0.5 sm:mt-0" />
+            <div>
+              <span className="font-semibold">
+                {paymentAnomalies.size}{" "}
+                {paymentAnomalies.size === 1 ? "cliente con anomalía" : "clientes con anomalías"} de pagos/documentos
+              </span>{" "}
+              <span className="text-amber-800">
+                (pagos huérfanos en documentos cancelados/inexistentes o sobrepagos que pueden desfasar Estado de Cuenta vs. CxC).
+              </span>
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={() => setOnlyWithAnomalies(prev => !prev)}
+            className={`px-3 py-1.5 rounded-lg text-xs font-semibold border transition-colors shrink-0 ${
+              onlyWithAnomalies
+                ? "bg-amber-600 text-white border-amber-600 hover:bg-amber-700"
+                : "bg-white text-amber-800 border-amber-300 hover:bg-amber-100"
+            }`}
+          >
+            {onlyWithAnomalies ? "Mostrar todos" : `Ver solo alertas (${paymentAnomalies.size})`}
+          </button>
+        </div>
+      )}
+
       {/* Main Grouped Table */}
       <div className="bg-white border rounded-2xl shadow-sm overflow-hidden">
         <div className="overflow-x-auto">
@@ -1051,6 +1104,25 @@ export default function CuentasCobrarPage() {
                             <span className="text-xs font-semibold px-2 py-0.5 rounded-full bg-slate-100 text-slate-600">
                               {client.documents.length} {client.documents.length === 1 ? "documento" : "documentos"}
                             </span>
+                            {client.anomaly && (
+                              <span
+                                title={client.anomaly.details.join(" | ")}
+                                className="inline-flex items-center gap-1 text-xs font-semibold px-2 py-0.5 rounded-full bg-amber-100 text-amber-800 border border-amber-300"
+                              >
+                                <AlertTriangle className="w-3.5 h-3.5 text-amber-600 shrink-0" />
+                                Alerta EC/CxC:{" "}
+                                {[
+                                  client.anomaly.orphanPaymentsCount > 0
+                                    ? `${client.anomaly.orphanPaymentsCount} huérfano${client.anomaly.orphanPaymentsCount > 1 ? "s" : ""}`
+                                    : "",
+                                  client.anomaly.overpaidDocsCount > 0
+                                    ? `${client.anomaly.overpaidDocsCount} sobrepago${client.anomaly.overpaidDocsCount > 1 ? "s" : ""}`
+                                    : ""
+                                ]
+                                  .filter(Boolean)
+                                  .join(" · ")}
+                              </span>
+                            )}
                           </div>
                         </td>
                         <td className="px-6 py-4 text-right font-semibold text-slate-600 text-xs">

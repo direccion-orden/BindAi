@@ -16,6 +16,10 @@ import { DocumentPaymentsTab } from "@/components/payments/DocumentPaymentsTab";
 import { formatClientNumber } from "@/lib/utils/clientNumber";
 import { ClientNameWithNumber } from "@/components/ventas/ClientNameWithNumber";
 import {
+  confirmCancelWithActivePayments,
+  reconcileRemissionCancellation,
+} from "@/lib/services/paymentOperations";
+import {
   computeSalesDocumentDisplayTotals,
   getSafeItemDiscountPercentage,
   getSafeItemLineTotal,
@@ -75,7 +79,16 @@ export default function RemisionDetallePage({ params: paramsPromise }: { params:
 
   const handleCancel = async () => {
     if (!companyId) return;
-    if (!window.confirm("¿Estás seguro de cancelar esta remisión? El inventario será devuelto al almacén y el pedido regresará a estatus 'Por Surtir'.")) return;
+    const hasOriginOrder = Boolean(remission.orderId || remission.idPedido || remission.orderNumber);
+    const confirmed = await confirmCancelWithActivePayments(
+      companyId,
+      remission.id,
+      hasOriginOrder
+        ? "¿Estás seguro de cancelar esta remisión? El inventario será devuelto al almacén y el pedido regresará a estatus 'Por Surtir'."
+        : "¿Estás seguro de cancelar esta remisión? El inventario será devuelto al almacén.",
+      hasOriginOrder
+    );
+    if (!confirmed) return;
     
     setCanceling(true);
     try {
@@ -89,80 +102,8 @@ export default function RemisionDetallePage({ params: paramsPromise }: { params:
       });
       console.log("Paso 1: Remisión marcada como cancelada.");
 
-      // 2. Update Order status and reconcile payments
-      const orderId = remission.orderId || remission.idPedido;
-      const orderNumber = remission.orderNumber;
-      
-      let targetOrderDocRef: any = null;
-      let targetOrderData: any = null;
-
-      if (orderId) {
-        const orderRef = doc(db, "companies", companyId, "pedidos", orderId);
-        const orderSnap = await getDoc(orderRef);
-        if (orderSnap.exists()) {
-          targetOrderDocRef = orderRef;
-          targetOrderData = orderSnap.data();
-        }
-      }
-
-      if (!targetOrderDocRef && orderNumber) {
-        const q = query(collection(db, "companies", companyId, "pedidos"), where("orderNumber", "==", orderNumber));
-        const qSnap = await getDocs(q);
-        if (!qSnap.empty) {
-          targetOrderDocRef = qSnap.docs[0].ref;
-          targetOrderData = qSnap.docs[0].data();
-        }
-      }
-
-      if (targetOrderDocRef && targetOrderData) {
-        try {
-          const finalTargetOrderId = targetOrderDocRef.id;
-          
-          // Reconcile payments associated with this remission or order
-          const paymentsRef = collection(db, "companies", companyId, "payments");
-          const [snapRemPayments, snapOrderPayments] = await Promise.all([
-            getDocs(query(paymentsRef, where("documentId", "==", remission.id))),
-            getDocs(query(paymentsRef, where("orderId", "==", finalTargetOrderId)))
-          ]);
-
-          const paymentDocsMap = new Map<string, any>();
-          snapRemPayments.docs.forEach(d => paymentDocsMap.set(d.id, d));
-          snapOrderPayments.docs.forEach(d => paymentDocsMap.set(d.id, d));
-
-          let activePaymentsSum = 0;
-          for (const pDoc of paymentDocsMap.values()) {
-            const pData = pDoc.data();
-            const isCancelled = pData.status === "cancelado" || pData.status === "cancelada";
-            if (!isCancelled) {
-              activePaymentsSum += Number(pData.amount) || 0;
-              // If the payment was pointing to this remission, point it back to the order
-              if (pData.documentId === remission.id) {
-                await updateDoc(pDoc.ref, {
-                  documentId: finalTargetOrderId,
-                  documentType: "pedido",
-                  updatedAt: new Date().toISOString()
-                });
-              }
-            }
-          }
-
-          const orderTotal = Number(targetOrderData.totalAmount) || 0;
-          let newOrderStatus = "por_surtir";
-          if (activePaymentsSum >= orderTotal - 0.01 && orderTotal > 0) {
-            newOrderStatus = "pagado";
-          }
-
-          await updateDoc(targetOrderDocRef, {
-            status: newOrderStatus,
-            paidAmount: activePaymentsSum,
-            remissionId: deleteField(),
-            updatedAt: new Date().toISOString()
-          });
-          console.log("Paso 2: Pedido y pagos reconciliados exitosamente. paidAmount:", activePaymentsSum);
-        } catch (err) {
-          console.error("Error al actualizar pedido y pagos:", err);
-        }
-      }
+      // 2. Reconcile origin order or cancel direct payments cleanly
+      await reconcileRemissionCancellation(companyId, remission.id, remission);
 
       // 3. Revert Inventory Deductions
       if (remission.items && Array.isArray(remission.items)) {

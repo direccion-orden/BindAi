@@ -17,6 +17,10 @@ import { FolderOpen } from "lucide-react";
 import { DocumentPaymentsTab } from "@/components/payments/DocumentPaymentsTab";
 import { formatClientNumber, formatClientWithNumber } from "@/lib/utils/clientNumber";
 import { ClientNameWithNumber } from "@/components/ventas/ClientNameWithNumber";
+import {
+  cancelActivePaymentsForDocument,
+  confirmCancelWithActivePayments,
+} from "@/lib/services/paymentOperations";
 
 export default function PedidoDetallePage({ params: paramsPromise }: { params: Promise<{ id: string }> }) {
   const params = React.use(paramsPromise);
@@ -327,10 +331,17 @@ export default function PedidoDetallePage({ params: paramsPromise }: { params: P
 
   const handleCancel = async () => {
     if (!companyId) return;
-    if (!window.confirm("¿Estás seguro de cancelar este pedido? Se marcará como cancelado y no podrá surtirse.")) return;
+    const confirmed = await confirmCancelWithActivePayments(
+      companyId,
+      order.id,
+      "¿Estás seguro de cancelar este pedido? Se marcará como cancelado y no podrá surtirse."
+    );
+    if (!confirmed) return;
     
     setCanceling(true);
     try {
+      await cancelActivePaymentsForDocument(companyId, order.id, "pedido");
+
       // Release related quote if it exists
       if (order.quoteId) {
         try {

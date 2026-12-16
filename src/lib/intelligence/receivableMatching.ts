@@ -317,3 +317,124 @@ export function buildReceivablePaymentIndex<
     },
   };
 }
+
+export interface ClientPaymentAnomaly {
+  clientId: string;
+  orphanPaymentsCount: number;
+  orphanPaymentsTotal: number;
+  overpaidDocsCount: number;
+  overpaidTotal: number;
+  details: string[];
+}
+
+/**
+ * Detects per-client payment anomalies that cause Estado de Cuenta and Cuentas por Cobrar to diverge:
+ * 1) Active payments pointing to cancelled or missing documents (orphan credits in Estado de Cuenta),
+ * 2) Documents whose direct payments exceed totalAmount (duplicates / overpayments hidden by CxC floor).
+ */
+export function detectClientPaymentAnomalies<
+  TPedido extends Record<string, unknown> & { id: string },
+  TRemision extends Record<string, unknown> & { id: string },
+  TFactura extends Record<string, unknown> & { id: string },
+  TPayment extends ReceivablePaymentRecord
+>(dataset: {
+  pedidos: TPedido[];
+  remisiones: TRemision[];
+  facturas: TFactura[];
+  payments: TPayment[];
+}): Map<string, ClientPaymentAnomaly> {
+  const anomalies = new Map<string, ClientPaymentAnomaly>();
+  const ensure = (clientId: string): ClientPaymentAnomaly => {
+    if (!anomalies.has(clientId)) {
+      anomalies.set(clientId, {
+        clientId,
+        orphanPaymentsCount: 0,
+        orphanPaymentsTotal: 0,
+        overpaidDocsCount: 0,
+        overpaidTotal: 0,
+        details: [],
+      });
+    }
+    return anomalies.get(clientId)!;
+  };
+
+  const activePayments = dataset.payments.filter((pm) => !isCancelledStatus(pm.status));
+  const matchedActivePaymentIds = new Set<string>();
+
+  // 1. Check direct matches across all non-cancelled docs (including converted orders & facturada remisiones)
+  for (const p of dataset.pedidos) {
+    if (isCancelledStatus(p.status)) continue;
+    const pNum = String(p.orderNumber || p.number || "");
+    const cid = String(p.clientId || "");
+    const matched = activePayments.filter((pm) =>
+      isDocumentPaymentMatch(p.id, pNum, "pedido", pm, cid)
+    );
+    matched.forEach((pm) => matchedActivePaymentIds.add(pm.id));
+
+    const paid = roundMoney(matched.reduce((s, pm) => s + toNumber(pm.amount, 0), 0));
+    const total = toNumber(p.totalAmount, 0);
+    if (cid && paid > total + 1.0) {
+      const entry = ensure(cid);
+      const excess = roundMoney(paid - total);
+      entry.overpaidDocsCount++;
+      entry.overpaidTotal = roundMoney(entry.overpaidTotal + excess);
+      entry.details.push(`Sobrepago en Pedido ${pNum || p.id}: +$${excess.toFixed(2)}`);
+    }
+  }
+
+  for (const r of dataset.remisiones) {
+    if (isCancelledStatus(r.status)) continue;
+    const rNum = String(r.remissionNumber || r.number || "");
+    const cid = String(r.clientId || "");
+    const matched = activePayments.filter((pm) =>
+      isDocumentPaymentMatch(r.id, rNum, "remision", pm, cid)
+    );
+    matched.forEach((pm) => matchedActivePaymentIds.add(pm.id));
+
+    const paid = roundMoney(matched.reduce((s, pm) => s + toNumber(pm.amount, 0), 0));
+    const total = toNumber(r.totalAmount, 0);
+    if (cid && paid > total + 1.0) {
+      const entry = ensure(cid);
+      const excess = roundMoney(paid - total);
+      entry.overpaidDocsCount++;
+      entry.overpaidTotal = roundMoney(entry.overpaidTotal + excess);
+      entry.details.push(`Sobrepago en Remisión ${rNum || r.id}: +$${excess.toFixed(2)}`);
+    }
+  }
+
+  for (const f of dataset.facturas) {
+    if (isCancelledStatus(f.status)) continue;
+    const fNum = String(f.invoiceNumber || "");
+    const cid = String(f.clientId || "");
+    const matched = activePayments.filter((pm) =>
+      isDocumentPaymentMatch(f.id, fNum, "factura", pm, cid)
+    );
+    matched.forEach((pm) => matchedActivePaymentIds.add(pm.id));
+
+    const paid = roundMoney(matched.reduce((s, pm) => s + toNumber(pm.amount, 0), 0));
+    const total = toNumber(f.totalAmount, 0);
+    if (cid && paid > total + 1.0) {
+      const entry = ensure(cid);
+      const excess = roundMoney(paid - total);
+      entry.overpaidDocsCount++;
+      entry.overpaidTotal = roundMoney(entry.overpaidTotal + excess);
+      entry.details.push(`Sobrepago en Factura ${fNum || f.id}: +$${excess.toFixed(2)}`);
+    }
+  }
+
+  // 2. Any active payment not matched to a non-cancelled doc is orphan (cancelled or missing doc)
+  for (const pm of activePayments) {
+    if (matchedActivePaymentIds.has(pm.id)) continue;
+    const cid = String(pm.clientId || "");
+    const amt = roundMoney(toNumber(pm.amount, 0));
+    if (!cid || amt < 1.0) continue;
+    const entry = ensure(cid);
+    entry.orphanPaymentsCount++;
+    entry.orphanPaymentsTotal = roundMoney(entry.orphanPaymentsTotal + amt);
+    entry.details.push(
+      `Pago huérfano $${amt.toFixed(2)} (${String(pm.documentType || "doc")} ${String(pm.documentNumber || pm.documentId || "")})`
+    );
+  }
+
+  return anomalies;
+}

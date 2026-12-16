@@ -1,4 +1,5 @@
 import { jsPDF } from "jspdf";
+import { isAnticipoApplicationPayment } from "@/lib/utils/paymentFilters";
 
 interface ErpClient {
   id: string;
@@ -141,8 +142,7 @@ export async function generateClientStatementPDFAndUpload(
       return;
     }
     const amt = parseFloat(d.amount) || 0;
-    const refLower = (d.reference || "").toLowerCase();
-    if (refLower.includes("anticipo")) {
+    if (isAnticipoApplicationPayment(d)) {
       return;
     }
     if (amt >= 0.01) {

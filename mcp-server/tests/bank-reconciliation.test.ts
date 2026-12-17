@@ -150,7 +150,10 @@ function createBankMockFirestore(): {
     },
   };
 
-  const makeSnap = (colData: Record<string, Record<string, unknown>>) => ({
+  const makeSnap = (
+    colData: Record<string, Record<string, unknown>>,
+    targetBacking: Record<string, Record<string, unknown>> = colData
+  ) => ({
     empty: Object.keys(colData).length === 0,
     docs: Object.entries(colData).map(([id, data]) => ({
       id,
@@ -158,10 +161,10 @@ function createBankMockFirestore(): {
       ref: {
         id,
         update: async (patch: Record<string, unknown>) => {
-          colData[id] = { ...colData[id], ...structuredClone(patch) };
+          targetBacking[id] = { ...targetBacking[id], ...structuredClone(patch) };
         },
         delete: async () => {
-          delete colData[id];
+          delete targetBacking[id];
         },
       },
       data: () => structuredClone(data),
@@ -169,7 +172,7 @@ function createBankMockFirestore(): {
   });
 
   const makeSubCollection = (colName: string, backing: Record<string, Record<string, unknown>>) => ({
-    get: async () => makeSnap(backing),
+    get: async () => makeSnap(backing, backing),
     where: (field: string, op: string, value: unknown) => ({
       get: async () => {
         const filtered: Record<string, Record<string, unknown>> = {};
@@ -178,7 +181,7 @@ function createBankMockFirestore(): {
             filtered[id] = rec;
           }
         }
-        return makeSnap(filtered);
+        return makeSnap(filtered, backing);
       },
     }),
     doc: (docId: string) => ({
@@ -612,6 +615,74 @@ describe("Bank Reconciliation MCP Tools", () => {
 
     const badTransfer = parsed.data.transferCandidates.find((t: any) => t.id === "tx-6111-other");
     assert.equal(badTransfer, undefined);
+
+    await client.close();
+  });
+
+  it("partially unreconciles a grouped provisional expense without cancelling sibling transactions until the last one is reverted", async () => {
+    mockData.store.expenses["exp-grp-1"] = {
+      id: "exp-grp-1",
+      documentNumber: "PROV-888111",
+      amount: 300,
+      paidAmount: 300,
+      status: "paid",
+      isProvisional: true,
+      linkedBankTransactionId: "tx-grp-1",
+      linkedBankTransactionIds: ["tx-grp-1", "tx-grp-2"],
+      groupedCount: 2,
+    };
+    mockData.store.outflows["out-grp-1"] = {
+      id: "out-grp-1",
+      documentId: "exp-grp-1",
+      amount: 300,
+      bankTransactionIds: ["tx-grp-1", "tx-grp-2"],
+    };
+    mockData.txStore["ba-bbva"]["tx-grp-1"] = {
+      date: "2026-12-16",
+      concept: "TASA DE DESCUENTO TPV",
+      amount: -200,
+      type: "EXPENSE",
+      reconciled: true,
+      reconcileType: "direct",
+      reconciledDocId: "exp-grp-1",
+      matchedDocumentId: "exp-grp-1",
+    };
+    mockData.txStore["ba-bbva"]["tx-grp-2"] = {
+      date: "2026-12-16",
+      concept: "IVA TASA TPV",
+      amount: -100,
+      type: "EXPENSE",
+      reconciled: true,
+      reconcileType: "direct",
+      reconciledDocId: "exp-grp-1",
+      matchedDocumentId: "exp-grp-1",
+    };
+
+    const token = await mintOAuthToken(baseUrl);
+    const transport = new StreamableHTTPClientTransport(new URL(`${baseUrl}/mcp`), {
+      requestInit: { headers: { Authorization: `Bearer ${token}` } },
+    });
+    const client = new Client({ name: "group-unrec-client", version: "1.0.0" });
+    await client.connect(transport);
+
+    const res1 = await client.callTool({
+      name: "unreconcile_bank_transaction",
+      arguments: { bankAccountId: "ba-bbva", transactionId: "tx-grp-1" },
+    });
+    assert.notEqual(res1.isError, true);
+    assert.equal(mockData.store.expenses["exp-grp-1"].status, "paid");
+    assert.equal(mockData.store.expenses["exp-grp-1"].amount, 100);
+    assert.deepEqual(mockData.store.expenses["exp-grp-1"].linkedBankTransactionIds, ["tx-grp-2"]);
+    assert.equal(mockData.txStore["ba-bbva"]["tx-grp-1"].reconciled, false);
+    assert.equal(mockData.txStore["ba-bbva"]["tx-grp-2"].reconciled, true);
+
+    const res2 = await client.callTool({
+      name: "unreconcile_bank_transaction",
+      arguments: { bankAccountId: "ba-bbva", transactionId: "tx-grp-2" },
+    });
+    assert.notEqual(res2.isError, true);
+    assert.equal(mockData.store.expenses["exp-grp-1"].status, "cancelado");
+    assert.equal(mockData.store.outflows["out-grp-1"], undefined);
 
     await client.close();
   });

@@ -9,6 +9,7 @@ import {
   classifyProvisionalExpense,
   ClassificationMemory
 } from "@/lib/services/expenseClassificationService";
+import { buildRepetitiveChargeGroups } from "@/lib/services/repetitiveChargeGrouping";
 export { findBankAccountingAccount };
 
 export interface ReconcileResult {
@@ -140,6 +141,8 @@ export async function runClientAiReconciliation(
           emitterName: data.emisorName || data.vendorName || data.issuerName,
           emitterRfc: data.emisorRfc || data.vendorRfc || data.issuerRfc,
           concept: data.concept || (data.conceptos ? JSON.stringify(data.conceptos) : ""),
+          items: data.items,
+          xmlBase64: data.xmlBase64,
           _type: "gasto"
         });
       });
@@ -157,6 +160,8 @@ export async function runClientAiReconciliation(
             emitterName: data.emisorName || data.vendorName || data.issuerName,
             emitterRfc: data.emisorRfc || data.vendorRfc || data.issuerRfc,
             concept: data.concept || (data.conceptos ? JSON.stringify(data.conceptos) : ""),
+            items: data.items,
+            xmlBase64: data.xmlBase64,
             _type: "gasto"
           });
         }
@@ -186,6 +191,11 @@ export async function runClientAiReconciliation(
         }
         if (isProv && data.linkedBankTransactionId) {
           existingProvByTxId.set(data.linkedBankTransactionId, { id: d.id, docNumber: data.documentNumber, data });
+        }
+        if (isProv && Array.isArray(data.linkedBankTransactionIds)) {
+          for (const linkedTxId of data.linkedBankTransactionIds) {
+            existingProvByTxId.set(linkedTxId, { id: d.id, docNumber: data.documentNumber, data });
+          }
         }
       });
     } catch (e) {
@@ -1157,6 +1167,357 @@ export async function runClientAiReconciliation(
     // Cargar en memoria caché el catálogo contable, centros de costos y memoria de reglas
     control?.onProgress?.(0, pendingTxs.length, "Cargando memoria contable y reglas de clasificación...");
     const classificationMemory: ClassificationMemory = await loadClassificationMemory(db, companyId);
+
+    // 5.1 Pre-agrupación determinista de cargos pequeños repetitivos (Comisiones TPV + IVA, comisiones bancarias, microcargos)
+    const groupedTxIds = new Set<string>();
+    const chargeGroups = buildRepetitiveChargeGroups(pendingTxs, candidates, {
+      bankAccountName: currentBankAccount.name || currentBankAccount.Name || ""
+    });
+
+    for (const group of chargeGroups) {
+      if (control?.isCancelled()) {
+        return { success: true, processedCount, details, cancelled: true };
+      }
+
+      const groupDate = group.lastDate || new Date().toISOString().split("T")[0];
+
+      if (group.matchedConsolidatedCandidate) {
+        const matchedCand = group.matchedConsolidatedCandidate;
+        const targetExpenseId = crypto.randomUUID();
+        const docNumber = matchedCand.invoiceNumber || matchedCand.uuid || "GAS-CONSOL";
+
+        let parsedItems: any[] = [];
+        if (matchedCand.items && matchedCand.items.length > 0) {
+          parsedItems = matchedCand.items;
+        } else if (matchedCand.xmlBase64) {
+          const rawItems = parseCfdiItems(matchedCand.xmlBase64);
+          parsedItems = rawItems.map((item) => ({
+            productId: null,
+            variantId: null,
+            productName: item.productName || "Partida SAT",
+            variantTitle: item.variantTitle || "",
+            quantity: item.quantity || 1,
+            unitCost: item.unitCost || 0,
+            amount: item.amount || ((item.quantity || 1) * (item.unitCost || 0)),
+            lineKey: item.lineKey || "",
+            costCenterId: null,
+            accountId: null,
+            locationId: null,
+            claveProdServ: item.claveProdServ || "",
+            unit: item.unidad || item.claveUnidad || "PZA"
+          }));
+        }
+        if (parsedItems.length === 0) {
+          parsedItems = [{
+            productId: null,
+            variantId: null,
+            productName: matchedCand.concept || group.label,
+            variantTitle: "",
+            quantity: 1,
+            unitCost: matchedCand.total || group.totalAmount,
+            amount: matchedCand.total || group.totalAmount,
+            lineKey: "",
+            costCenterId: null,
+            accountId: null,
+            locationId: null
+          }];
+        }
+
+        const classifiedItems = await classifyExpenseItemsBatch(
+          parsedItems,
+          {
+            id: matchedCand.vendorId || "",
+            name: matchedCand.emitterName || matchedCand.vendorName || "Institución Bancaria",
+            rfc: matchedCand.emitterRfc || matchedCand.vendorRfc || ""
+          },
+          classificationMemory,
+          apiKey
+        );
+        const primaryItem = classifiedItems[0] || null;
+
+        await setDoc(doc(db, "companies", companyId, "expenses", targetExpenseId), {
+          id: targetExpenseId,
+          number: 100,
+          documentNumber: docNumber,
+          date: matchedCand.date || groupDate,
+          vendorId: matchedCand.vendorId || "",
+          vendorName: matchedCand.emitterName || matchedCand.vendorName || "Institución Bancaria",
+          vendorRfc: matchedCand.emitterRfc || matchedCand.vendorRfc || "",
+          concept: matchedCand.concept || `${group.label} (${group.txs.length} movs.)`,
+          amount: matchedCand.total || group.totalAmount,
+          vatRate: 0.16,
+          paidAmount: group.totalAmount,
+          status: "paid",
+          items: classifiedItems,
+          accountId: primaryItem?.accountId || null,
+          accountCode: primaryItem?.accountCode || null,
+          accountName: primaryItem?.accountName || null,
+          costCenterId: primaryItem?.costCenterId || null,
+          satInvoiceId: matchedCand.id,
+          xmlBase64: matchedCand.xmlBase64 || null,
+          linkedBankTransactionId: group.txIds[0],
+          linkedBankTransactionIds: group.txIds,
+          groupedCount: group.txs.length,
+          groupPeriod: group.monthKey,
+          isProvisional: false,
+          isPendingFiscalInvoice: false,
+          createdAt: new Date().toISOString(),
+          createdBy: userEmail || "Agente IA (Conciliación Agrupada)",
+          _type: "gasto_manual"
+        });
+
+        await updateDoc(doc(db, "companies", companyId, "expenses_inbox", matchedCand.id), {
+          status: "paid",
+          paidAmount: matchedCand.total || group.totalAmount,
+          reconciled: true,
+          reconciledAt: new Date().toISOString(),
+          expenseId: targetExpenseId,
+          linkedExpenseId: targetExpenseId
+        });
+
+        const outflowId = crypto.randomUUID();
+        await setDoc(doc(db, "companies", companyId, "outflows", outflowId), {
+          id: outflowId,
+          amount: group.totalAmount,
+          date: groupDate,
+          method: defaultPaymentMethod,
+          reference: `LOTE-${group.monthKey}-${docNumber}`,
+          documentId: targetExpenseId,
+          documentType: "gasto_manual",
+          documentNumber: docNumber,
+          providerName: matchedCand.emitterName || "Institución Bancaria",
+          bankAccountId,
+          bankTransactionIds: group.txIds,
+          createdAt: new Date().toISOString(),
+          createdBy: "Agente IA"
+        });
+
+        const journalId = crypto.randomUUID();
+        const vatAmount = group.vatSubtotal > 0 ? group.vatSubtotal : Number((group.totalAmount - group.totalAmount / 1.16).toFixed(2));
+        const subtotal = Number((group.totalAmount - vatAmount).toFixed(2));
+        const entries: any[] = [
+          {
+            accountId: primaryItem?.accountId || undefined,
+            accountCode: primaryItem?.accountCode || "601.01",
+            accountName: primaryItem?.accountName || "Gastos Generales",
+            costCenterId: primaryItem?.costCenterId || null,
+            debit: subtotal,
+            credit: 0
+          },
+          ...(vatAmount > 0
+            ? [{ accountCode: "118.01", accountName: "IVA Acreditable Pagado", debit: vatAmount, credit: 0 }]
+            : []),
+          { accountCode: bankAccountInfo.code, accountName: bankAccountInfo.name, debit: 0, credit: group.totalAmount }
+        ];
+
+        await setDoc(doc(db, "companies", companyId, "journal_entries", journalId), {
+          id: journalId,
+          date: groupDate,
+          concept: `Conciliación Agrupada CFDI (${group.txs.length} movs.): ${matchedCand.emitterName || group.label}`,
+          reference: docNumber,
+          documentId: targetExpenseId,
+          entries,
+          createdAt: new Date().toISOString()
+        });
+
+        const reason = `Conciliación agrupada determinista (${group.txs.length} cargos en ${group.monthKey}, total $${group.totalAmount.toFixed(2)}) vinculada al CFDI ${docNumber}.`;
+        for (const gTx of group.txs) {
+          await updateDoc(doc(db, "companies", companyId, "bankAccounts", bankAccountId, "transactions", gTx.id), {
+            reconciled: true,
+            reconciledType: "match",
+            reconciledDocId: targetExpenseId,
+            isGroupedReconciliation: true,
+            groupPeriod: group.monthKey,
+            reconciledBy: "AI_AGENT",
+            confidenceScore: 0.96,
+            aiMatchReason: reason,
+            reconciledAt: new Date().toISOString()
+          });
+          groupedTxIds.add(gTx.id);
+          processedCount++;
+          details.push({ txId: gTx.id, action: "GROUPED_MATCH_INVOICE", docNumber, reasoning: reason });
+        }
+
+        const candIdx = candidates.findIndex(c => c.id === matchedCand.id);
+        if (candIdx >= 0) candidates.splice(candIdx, 1);
+      } else if (includeProvisionalExpenses) {
+        const anchorTx = group.txs.find(t => {
+          const c = String(t.concept || "").toUpperCase();
+          return !c.includes("IVA TASA") && !c.includes("IVA COM");
+        }) || group.txs[0];
+
+        const resolved = resolveVendorAndConcept(
+          String(anchorTx.concept || ""),
+          bankAccountInfo.name || currentBankAccount.name || currentBankAccount.Name || "Banco",
+          undefined,
+          `${group.label} (${group.txs.length} movs.)`
+        );
+
+        const provClassification = await classifyProvisionalExpense(
+          `${group.label} ${String(anchorTx.concept || "")}`,
+          group.totalAmount,
+          { id: resolved.vendorId, name: resolved.vendorName, rfc: resolved.vendorRfc },
+          classificationMemory,
+          apiKey
+        );
+
+        const existingGroupExp = group.txIds.map(id => existingProvByTxId.get(id)).find(Boolean);
+        const expenseId = existingGroupExp?.id || crypto.randomUUID();
+        const documentNumber =
+          existingGroupExp?.docNumber || `PROV-${Math.floor(100000 + Math.random() * 900000)}`;
+
+        const groupedItems =
+          group.isBankCharge && group.feeSubtotal > 0 && group.vatSubtotal > 0
+            ? [
+                {
+                  productName: "Comisiones y servicios bancarios / TPV agrupados",
+                  quantity: 1,
+                  unitCost: group.feeSubtotal,
+                  amount: group.feeSubtotal,
+                  accountId: provClassification.accountId || null,
+                  accountCode: provClassification.accountCode,
+                  accountName: provClassification.accountName,
+                  costCenterId: provClassification.costCenterId || null
+                },
+                {
+                  productName: "IVA de comisiones bancarias / TPV agrupado",
+                  quantity: 1,
+                  unitCost: group.vatSubtotal,
+                  amount: group.vatSubtotal,
+                  accountId: null,
+                  accountCode: "118.01",
+                  accountName: "IVA Acreditable Pagado",
+                  costCenterId: null
+                }
+              ]
+            : [
+                {
+                  productName: `${group.label} (${group.txs.length} cargos)`,
+                  quantity: 1,
+                  unitCost: group.totalAmount,
+                  amount: group.totalAmount,
+                  accountId: provClassification.accountId || null,
+                  accountCode: provClassification.accountCode,
+                  accountName: provClassification.accountName,
+                  costCenterId: provClassification.costCenterId || null
+                }
+              ];
+
+        await setDoc(doc(db, "companies", companyId, "expenses", expenseId), {
+          id: expenseId,
+          documentNumber,
+          date: groupDate,
+          vendorId: resolved.vendorId || "",
+          vendorName: resolved.vendorName,
+          vendorRfc: resolved.vendorRfc || "",
+          concept: `${group.label} (${group.txs.length} movs.)`,
+          rawBankConcept: group.txs.map(t => String(t.concept || "")).slice(0, 5).join(" | "),
+          amount: group.totalAmount,
+          paidAmount: group.totalAmount,
+          status: "paid",
+          isProvisional: true,
+          isPendingFiscalInvoice: true,
+          linkedBankTransactionId: group.txIds[0],
+          linkedBankTransactionIds: group.txIds,
+          groupedCount: group.txs.length,
+          groupPeriod: group.monthKey,
+          items: groupedItems,
+          accountId: provClassification.accountId || null,
+          accountCode: provClassification.accountCode,
+          accountName: provClassification.accountName,
+          costCenterId: provClassification.costCenterId || null,
+          createdAt: existingGroupExp?.data?.createdAt || new Date().toISOString(),
+          updatedAt: new Date().toISOString(),
+          createdBy: existingGroupExp?.data?.createdBy || "Agente IA (Provisional Agrupado)",
+          _type: "gasto_manual"
+        }, { merge: true });
+
+        const existingOutflowSnap = await getDocs(query(collection(db, "companies", companyId, "outflows"), where("documentId", "==", expenseId)));
+        const outflowId = existingOutflowSnap.empty ? crypto.randomUUID() : existingOutflowSnap.docs[0].id;
+        await setDoc(doc(db, "companies", companyId, "outflows", outflowId), {
+          id: outflowId,
+          amount: group.totalAmount,
+          date: groupDate,
+          method: defaultPaymentMethod,
+          reference: `LOTE-${group.monthKey}-${documentNumber}`,
+          documentId: expenseId,
+          documentType: "gasto_manual",
+          documentNumber,
+          providerName: resolved.vendorName,
+          bankAccountId,
+          bankTransactionIds: group.txIds,
+          createdAt: existingOutflowSnap.empty ? new Date().toISOString() : (existingOutflowSnap.docs[0].data().createdAt || new Date().toISOString()),
+          updatedAt: new Date().toISOString(),
+          createdBy: "Agente IA"
+        }, { merge: true });
+
+        const existingJournalSnap = await getDocs(query(collection(db, "companies", companyId, "journal_entries"), where("documentId", "==", expenseId)));
+        const journalId = existingJournalSnap.empty ? crypto.randomUUID() : existingJournalSnap.docs[0].id;
+        const provEntries: any[] =
+          group.isBankCharge && group.feeSubtotal > 0 && group.vatSubtotal > 0
+            ? [
+                {
+                  accountId: provClassification.accountId || undefined,
+                  accountCode: provClassification.accountCode,
+                  accountName: provClassification.accountName,
+                  costCenterId: provClassification.costCenterId || null,
+                  debit: group.feeSubtotal,
+                  credit: 0
+                },
+                {
+                  accountCode: "118.01",
+                  accountName: "IVA Acreditable Pagado",
+                  debit: group.vatSubtotal,
+                  credit: 0
+                },
+                { accountCode: bankAccountInfo.code, accountName: bankAccountInfo.name, debit: 0, credit: group.totalAmount }
+              ]
+            : [
+                {
+                  accountId: provClassification.accountId || undefined,
+                  accountCode: provClassification.accountCode,
+                  accountName: provClassification.accountName,
+                  costCenterId: provClassification.costCenterId || null,
+                  debit: group.totalAmount,
+                  credit: 0
+                },
+                { accountCode: bankAccountInfo.code, accountName: bankAccountInfo.name, debit: 0, credit: group.totalAmount }
+              ];
+
+        await setDoc(doc(db, "companies", companyId, "journal_entries", journalId), {
+          id: journalId,
+          date: groupDate,
+          concept: `Gasto Provisional Agrupado IA (${group.txs.length} movs.): ${resolved.vendorName} - ${group.label}`,
+          reference: documentNumber,
+          documentId: expenseId,
+          entries: provEntries,
+          createdAt: existingJournalSnap.empty ? new Date().toISOString() : (existingJournalSnap.docs[0].data().createdAt || new Date().toISOString()),
+          updatedAt: new Date().toISOString()
+        }, { merge: true });
+
+        const reason = `Agrupación automática (${group.txs.length} cargos repetitivos en ${group.monthKey}, total $${group.totalAmount.toFixed(2)}) consolidada en ${documentNumber}.`;
+        for (const gTx of group.txs) {
+          await updateDoc(doc(db, "companies", companyId, "bankAccounts", bankAccountId, "transactions", gTx.id), {
+            reconciled: true,
+            reconciledType: "direct",
+            reconciledDocId: expenseId,
+            isGroupedReconciliation: true,
+            groupPeriod: group.monthKey,
+            reconciledBy: "AI_AGENT",
+            confidenceScore: 0.95,
+            aiMatchReason: reason,
+            reconciledAt: new Date().toISOString()
+          });
+          groupedTxIds.add(gTx.id);
+          processedCount++;
+          details.push({ txId: gTx.id, action: "GROUPED_PROVISIONAL_EXPENSE", documentNumber, reasoning: reason });
+        }
+      }
+    }
+
+    if (groupedTxIds.size > 0) {
+      pendingTxs = pendingTxs.filter(t => !groupedTxIds.has(t.id));
+    }
 
     for (let idx = 0; idx < pendingTxs.length; idx++) {
       // ─────────────────────────────────────────────────────────────

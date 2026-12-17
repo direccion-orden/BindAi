@@ -2023,10 +2023,38 @@ export async function unreconcileBankTransactionServer(
           (typeof expData.documentNumber === "string" && expData.documentNumber.startsWith("PROV-"))
       );
 
-      if (isProv) {
+      const linkedIds: string[] = Array.isArray(expData.linkedBankTransactionIds)
+        ? expData.linkedBankTransactionIds.map(String)
+        : [];
+      const remainingLinkedIds = linkedIds.filter((id) => id !== input.transactionId);
+
+      if (isProv && remainingLinkedIds.length > 0) {
+        const currentAmount = toNumber(expData.amount, 0);
+        const currentPaid = toNumber(expData.paidAmount, currentAmount);
+        const newAmount = roundMoney(Math.max(0, currentAmount - absAmount));
+        const newPaid = roundMoney(Math.max(0, currentPaid - absAmount));
+        await expRef.update({
+          amount: newAmount,
+          paidAmount: newPaid,
+          linkedBankTransactionId: remainingLinkedIds[0],
+          linkedBankTransactionIds: remainingLinkedIds,
+          groupedCount: remainingLinkedIds.length,
+          updatedAt: nowIso,
+        });
+        const outSnap = await companyRef.collection("outflows").where("documentId", "==", docId).get();
+        for (const oDoc of outSnap.docs) {
+          const oAmt = toNumber(oDoc.data()?.amount, 0);
+          await oDoc.ref.update({
+            amount: roundMoney(Math.max(0, oAmt - absAmount)),
+            bankTransactionIds: remainingLinkedIds,
+          });
+        }
+      } else if (isProv) {
         await expRef.update({
           status: "cancelado",
           paidAmount: 0,
+          linkedBankTransactionIds: [],
+          groupedCount: 0,
           cancelledAt: nowIso,
           cancelledReason: input.reason || "Desconciliación bancaria MCP",
         });
@@ -2040,10 +2068,28 @@ export async function unreconcileBankTransactionServer(
         }
       } else {
         const currentPaid = toNumber(expData.paidAmount, 0);
-        await expRef.update({
+        const updates: Record<string, unknown> = {
           paidAmount: roundMoney(Math.max(0, currentPaid - absAmount)),
           status: "pending",
-        });
+        };
+        if (linkedIds.length > 0) {
+          updates.linkedBankTransactionIds = remainingLinkedIds;
+          updates.linkedBankTransactionId = remainingLinkedIds[0] || null;
+          updates.groupedCount = remainingLinkedIds.length;
+        }
+        await expRef.update(updates);
+
+        if (expData.satInvoiceId) {
+          const satRef = companyRef.collection("expenses_inbox").doc(String(expData.satInvoiceId));
+          const satSnap = await satRef.get();
+          if (satSnap.exists) {
+            const satPaid = toNumber(satSnap.data()?.paidAmount, 0);
+            await satRef.update({
+              paidAmount: roundMoney(Math.max(0, satPaid - absAmount)),
+              status: "pending",
+            });
+          }
+        }
       }
       revertedDocumentIds.push(docId);
     }

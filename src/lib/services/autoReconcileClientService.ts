@@ -1,7 +1,7 @@
 import { doc, getDoc, getDocs, collection, setDoc, updateDoc, addDoc, increment, query, where } from "firebase/firestore";
 import { Firestore } from "firebase/firestore";
 import { GoogleGenerativeAI } from "@google/generative-ai";
-import { isCreditAccount } from "@/types/bank";
+import { isCreditAccount, findBankAccountingAccount } from "@/types/bank";
 import { parseCfdiItems } from "@/lib/cfdi/parseInvoiceItems";
 import {
   loadClassificationMemory,
@@ -9,55 +9,7 @@ import {
   classifyProvisionalExpense,
   ClassificationMemory
 } from "@/lib/services/expenseClassificationService";
-
-export const findBankAccountingAccount = (physicalBankAccount: any, accountingAccountsAll: any[]) => {
-  if (!physicalBankAccount) return null;
-  const bankAccountingId = physicalBankAccount.accountId;
-  if (bankAccountingId && bankAccountingId !== "undefined") {
-    const acc = accountingAccountsAll.find(a => a.id === bankAccountingId);
-    if (acc) return acc;
-  }
-  
-  const isCredit = isCreditAccount(physicalBankAccount);
-
-  // Fallback: search by name
-  const bankName = (physicalBankAccount.Name || physicalBankAccount.name || "").toLowerCase().trim();
-  if (bankName) {
-    if (isCredit) {
-      let matchedAcc = accountingAccountsAll.find(a => 
-        (a.code?.startsWith("205") || a.code?.startsWith("201")) && 
-        a.name.toLowerCase().trim() === bankName
-      );
-      if (matchedAcc) return matchedAcc;
-
-      matchedAcc = accountingAccountsAll.find(a => 
-        (a.code?.startsWith("205") || a.code?.startsWith("201")) && 
-        (bankName.includes(a.name.toLowerCase().trim()) || a.name.toLowerCase().trim().includes(bankName))
-      );
-      if (matchedAcc) return matchedAcc;
-
-      matchedAcc = accountingAccountsAll.find(a => a.code?.startsWith("205"));
-      if (matchedAcc) return matchedAcc;
-    }
-
-    let matchedAcc = accountingAccountsAll.find(a => 
-      (a.code?.startsWith("102") || a.code?.startsWith("101")) && 
-      a.name.toLowerCase().trim() === bankName
-    );
-    if (matchedAcc) return matchedAcc;
-
-    matchedAcc = accountingAccountsAll.find(a => 
-      (a.code?.startsWith("102") || a.code?.startsWith("101")) && 
-      (bankName.includes(a.name.toLowerCase().trim()) || a.name.toLowerCase().trim().includes(bankName))
-    );
-    if (matchedAcc) return matchedAcc;
-  }
-
-  if (isCredit) {
-    return accountingAccountsAll.find(a => a.code?.startsWith("205")) || { id: "acc-205-01", code: "205.01", name: "Tarjetas de Crédito" };
-  }
-  return accountingAccountsAll.find(a => a.code?.startsWith("102")) || { id: "acc-102-01", code: "102.01", name: "Bancos" };
-};
+export { findBankAccountingAccount };
 
 export interface ReconcileResult {
   success: boolean;

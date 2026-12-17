@@ -245,6 +245,9 @@ describe("EODC Intelligence MCP Server (OAuth 2.1 PKCE + 10 Streamable HTTP Tool
       salesOrderWriteAllowedRoles: [],
       enablePaymentEvidenceWrite: true,
       paymentEvidenceWriteAllowedEmails: [],
+      enableBankReconciliationWrite: true,
+      bankReconciliationWriteAllowedEmails: [],
+      bankReconciliationWriteAllowedRoles: [],
       firebaseStorageBucket: "test-bucket.firebasestorage.app",
       firebaseWeb: { apiKey: "fake", authDomain: "fake.firebaseapp.com", projectId: "fake" },
       accessTokenTtlSeconds: 3600,
@@ -435,11 +438,13 @@ describe("EODC Intelligence MCP Server (OAuth 2.1 PKCE + 10 Streamable HTTP Tool
     await client.connect(transport);
 
     const listed = await client.listTools();
-    assert.equal(listed.tools.length, 16);
+    assert.equal(listed.tools.length, 21);
     const writeToolNames = new Set([
       "create_sales_order",
       "update_sales_order",
       "create_payment_evidence",
+      "reconcile_bank_transaction",
+      "unreconcile_bank_transaction",
     ]);
     for (const t of listed.tools) {
       if (writeToolNames.has(t.name)) {

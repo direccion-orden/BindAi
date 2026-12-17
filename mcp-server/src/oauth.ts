@@ -13,6 +13,7 @@ const SUPPORTED_SCOPES = [
   "erp:read",
   "erp:orders:write",
   "erp:evidences:write",
+  "erp:reconciliation:write",
 ] as const;
 
 interface RegisteredClientClaims {
@@ -129,8 +130,10 @@ export function createOAuthRouter(config: ServerConfig, authorizer: UserAuthoriz
       scopes_supported: SUPPORTED_SCOPES,
       bearer_methods_supported: ["header"],
       resource_name:
-        config.enableSalesOrderWrite || config.enablePaymentEvidenceWrite
-          ? "EODC Intelligence (EODC ERP - Lectura, Pedidos y Evidencias)"
+        config.enableSalesOrderWrite ||
+        config.enablePaymentEvidenceWrite ||
+        config.enableBankReconciliationWrite
+          ? "EODC Intelligence (EODC ERP - Lectura, Pedidos, Evidencias y Conciliación)"
           : "EODC Intelligence (EODC ERP - Solo Lectura)",
     });
   };
@@ -181,7 +184,7 @@ export function createOAuthRouter(config: ServerConfig, authorizer: UserAuthoriz
         typ: "dcr_client",
         client_name: clientName,
         redirect_uris: redirectUris,
-        scopes_version: 3,
+        scopes_version: 4,
       } satisfies RegisteredClientClaims)
         .setProtectedHeader({ alg: "HS256" })
         .setIssuer(config.baseUrl)
@@ -252,7 +255,7 @@ export function createOAuthRouter(config: ServerConfig, authorizer: UserAuthoriz
     // cached scopes on reauthorization; upgrade them for enabled write modules.
     const clientScopesVersion = Number(payload.scopes_version) || 1;
     const upgradedScopes = [...requestedScopes];
-    if (clientScopesVersion < 3 && upgradedScopes.includes("mcp:tools")) {
+    if (clientScopesVersion < 4 && upgradedScopes.includes("mcp:tools")) {
       if (config.enableSalesOrderWrite && !upgradedScopes.includes("erp:orders:write")) {
         upgradedScopes.push("erp:orders:write");
       }
@@ -261,6 +264,12 @@ export function createOAuthRouter(config: ServerConfig, authorizer: UserAuthoriz
         !upgradedScopes.includes("erp:evidences:write")
       ) {
         upgradedScopes.push("erp:evidences:write");
+      }
+      if (
+        config.enableBankReconciliationWrite &&
+        !upgradedScopes.includes("erp:reconciliation:write")
+      ) {
+        upgradedScopes.push("erp:reconciliation:write");
       }
     }
 
@@ -329,12 +338,12 @@ export function createOAuthRouter(config: ServerConfig, authorizer: UserAuthoriz
 </head>
 <body>
   <div class="card">
-    <span class="badge">Lectura + Pedidos y Evidencias • OAuth 2.1 PKCE</span>
+    <span class="badge">Lectura + Pedidos, Evidencias y Conciliación • OAuth 2.1 PKCE</span>
     <h1>Conectar EODC ERP con ${escapeHtml(clientName)}</h1>
-    <p>Inicia sesión con tu cuenta corporativa de Google para autorizar consultas financieras (Ventas, P&amp;L, Flujo, CxC y CxP), creación/edición de pedidos y carga de evidencias de pago.</p>
+    <p>Inicia sesión con tu cuenta corporativa de Google para autorizar consultas financieras (Ventas, P&amp;L, Flujo, CxC, CxP y Bancos), creación/edición de pedidos, evidencias de pago y conciliación bancaria.</p>
     <div class="box">
       <div><strong>Dominio autorizado:</strong> @${escapeHtml(config.allowedEmailDomain)}</div>
-      <div><strong>Alcance:</strong> ${escapeHtml(effectiveScope)} (lectura global; escritura acotada a pedidos y evidencias)</div>
+      <div><strong>Alcance:</strong> ${escapeHtml(effectiveScope)} (lectura global; escritura acotada a pedidos, evidencias y conciliación bancaria)</div>
     </div>
     <button id="loginBtn" type="button">Iniciar sesión con Google (@${escapeHtml(config.allowedEmailDomain)})</button>
     <div id="errorBox" class="err"></div>

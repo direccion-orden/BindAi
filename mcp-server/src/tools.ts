@@ -5,6 +5,7 @@ import { z } from "zod";
 import {
   createPaymentEvidence,
   createSalesOrder,
+  findReconciliationCandidates,
   getAccountsPayableSummary,
   getAccountsReceivableReportData,
   getAccountsReceivableSummary,
@@ -16,9 +17,13 @@ import {
   getSalesBreakdown,
   getSalesOrder,
   getSalesSummary,
+  listBankAccounts,
+  listBankTransactions,
   listExpensesAndCosts,
   listSalesDocuments,
+  reconcileBankTransaction,
   searchOrderCatalog,
+  unreconcileBankTransactionServer,
   updateSalesOrder,
   type EvidenceStorageLike,
   type IntelligenceResult,
@@ -238,6 +243,15 @@ export function createEodcMcpServer(db: Firestore, options: McpServerOptions = {
     requiredScope: "erp:evidences:write",
     allowedEmails: options.config?.paymentEvidenceWriteAllowedEmails || [],
     deniedMessage: "Tu usuario no tiene permisos para subir evidencias de pago desde el MCP.",
+  });
+
+  const reconciliationWritePolicy = () => ({
+    enabled: options.config ? options.config.enableBankReconciliationWrite : true,
+    disabledMessage: "La conciliación bancaria vía MCP está deshabilitada.",
+    requiredScope: "erp:reconciliation:write",
+    allowedEmails: options.config?.bankReconciliationWriteAllowedEmails || [],
+    allowedRoles: options.config?.bankReconciliationWriteAllowedRoles || [],
+    deniedMessage: "Tu usuario no tiene permisos para conciliar o desconciliar movimientos bancarios desde el MCP.",
   });
 
   const withAudit = async <T>(
@@ -831,6 +845,185 @@ export function createEodcMcpServer(db: Firestore, options: McpServerOptions = {
           },
         };
       })
+  );
+
+  // 17. list_bank_accounts
+  server.registerTool(
+    "list_bank_accounts",
+    {
+      title: "Listar Cuentas Bancarias y Saldos",
+      description:
+        "Lista todas las cuentas bancarias, cajas y tarjetas de crédito de la empresa con su saldo calculado, conteo de movimientos pendientes vs. conciliados y totales de efectivo líquido vs. crédito.",
+      inputSchema: {
+        includeCredit: z
+          .boolean()
+          .optional()
+          .describe("Incluye cuentas de tarjeta de crédito (defecto true)."),
+      },
+      annotations: READ_ONLY_ANNOTATIONS,
+    },
+    async (args, extra) =>
+      withAudit("list_bank_accounts", args, extra.authInfo, ({ companyId }) =>
+        listBankAccounts(db, companyId, args)
+      )
+  );
+
+  // 18. list_bank_transactions
+  server.registerTool(
+    "list_bank_transactions",
+    {
+      title: "Consultar Movimientos Bancarios",
+      description:
+        "Consulta los movimientos bancarios pendientes o conciliados por cuenta (o en todas las cuentas), filtrables por estatus (pending/reconciled/all), dirección (income/expense/all), periodo, rango de montos y texto.",
+      inputSchema: {
+        bankAccountId: z.string().optional().describe("ID exacto de la cuenta bancaria."),
+        bankAccountName: z.string().optional().describe("Nombre parcial de la cuenta si no se conoce el ID."),
+        status: z
+          .enum(["pending", "reconciled", "all"])
+          .optional()
+          .describe("Estado de conciliación (defecto pending)."),
+        direction: z
+          .enum(["income", "expense", "all"])
+          .optional()
+          .describe("Abonos (income), cargos (expense) o todos (defecto all)."),
+        period: PeriodFilterSchema,
+        search: z.string().optional().describe("Búsqueda parcial por concepto, referencia, folio o monto."),
+        minAmount: z.number().min(0).optional().describe("Monto absoluto mínimo."),
+        maxAmount: z.number().min(0).optional().describe("Monto absoluto máximo."),
+        limit: z.number().int().min(1).max(200).optional().describe("Máximo de movimientos a devolver (defecto 50)."),
+      },
+      annotations: READ_ONLY_ANNOTATIONS,
+    },
+    async (args, extra) =>
+      withAudit("list_bank_transactions", args, extra.authInfo, ({ companyId }) =>
+        listBankTransactions(db, companyId, {
+          ...args,
+          period: args.period as PeriodFilter | undefined,
+        })
+      )
+  );
+
+  // 19. find_reconciliation_candidates
+  server.registerTool(
+    "find_reconciliation_candidates",
+    {
+      title: "Buscar Candidatos de Conciliación Bancaria",
+      description:
+        "Dado un movimiento bancario (bankAccountId + transactionId), busca y rankea facturas/remisiones por cobrar (o liquidaciones TPV), gastos/CFDIs por pagar y posibles traspasos contraparte en otras cuentas, además de catálogos contables (cuentas, sucursales y proveedores).",
+      inputSchema: {
+        bankAccountId: z.string().min(1).describe("ID de la cuenta bancaria."),
+        transactionId: z.string().min(1).describe("ID del movimiento bancario."),
+        candidateLimit: z
+          .number()
+          .int()
+          .min(1)
+          .max(50)
+          .optional()
+          .describe("Máximo de documentos candidatos (defecto 15)."),
+        includeCatalogs: z
+          .boolean()
+          .optional()
+          .describe("Incluye cuentas contables, sucursales y proveedores (defecto true)."),
+      },
+      annotations: READ_ONLY_ANNOTATIONS,
+    },
+    async (args, extra) =>
+      withAudit("find_reconciliation_candidates", args, extra.authInfo, ({ companyId }) =>
+        findReconciliationCandidates(db, companyId, args)
+      )
+  );
+
+  // 20. reconcile_bank_transaction
+  server.registerTool(
+    "reconcile_bank_transaction",
+    {
+      title: "Conciliar Movimiento Bancario",
+      description:
+        "Ejecuta la conciliación bancaria de uno o más movimientos del mismo signo: 'match' (vincular factura/remisión/lote TPV o CFDI/gasto manual), 'direct' (clasificación directa con creación de gasto/ingreso y póliza) o 'transfer' (traspaso entre dos cuentas propias). Usa find_reconciliation_candidates antes para obtener IDs reales.",
+      inputSchema: {
+        bankAccountId: z.string().min(1).describe("ID de la cuenta bancaria del movimiento."),
+        transactionIds: z
+          .array(z.string().min(1))
+          .min(1)
+          .describe("IDs de movimiento(s) bancario(s) pendientes del mismo signo."),
+        mode: z
+          .enum(["match", "direct", "transfer"])
+          .describe("Modo de conciliación: match (documento), direct (clasificación contable directa) o transfer (traspaso)."),
+        documentIds: z
+          .array(z.string().min(1))
+          .optional()
+          .describe("Para mode='match': ID(s) de factura, remisión, gasto o CFDI de expenses_inbox."),
+        documentCollection: z
+          .enum(["facturas", "remisiones", "expenses", "expenses_inbox"])
+          .optional()
+          .describe("Colección explícita del documento en mode='match' (opcional)."),
+        accountingAccountId: z
+          .string()
+          .optional()
+          .describe("ID de cuenta contable (obligatorio en mode='direct' y en cargos mode='match' sin cuenta previa)."),
+        locationId: z
+          .string()
+          .optional()
+          .describe("ID de sucursal (requerido en gastos si hay más de una sucursal)."),
+        costCenterId: z.string().nullable().optional().describe("ID de centro de costos opcional."),
+        vendorId: z.string().optional().describe("ID de proveedor opcional en gasto directo."),
+        description: z.string().max(500).optional().describe("Descripción o concepto del gasto/ingreso directo."),
+        vatRate: z
+          .number()
+          .min(0)
+          .max(1)
+          .optional()
+          .describe("Tasa de IVA decimal para gastos (ej. 0.16 o 0; defecto 0.16)."),
+        expenseDate: z
+          .string()
+          .regex(/^\d{4}-\d{2}-\d{2}$/)
+          .optional()
+          .describe("Fecha contable del gasto YYYY-MM-DD (opcional)."),
+        targetBankAccountId: z
+          .string()
+          .optional()
+          .describe("Para mode='transfer': ID de la cuenta bancaria contraparte."),
+        targetTransactionId: z
+          .string()
+          .optional()
+          .describe("Para mode='transfer': ID del movimiento contraparte con signo opuesto."),
+        idempotencyKey: z
+          .string()
+          .max(120)
+          .optional()
+          .describe("Clave opcional para evitar duplicados ante reintentos."),
+      },
+      annotations: ORDER_WRITE_ANNOTATIONS,
+    },
+    async (args, extra) =>
+      withWriteAudit("reconcile_bank_transaction", args, extra.authInfo, reconciliationWritePolicy(), (ctx) =>
+        reconcileBankTransaction(db, ctx.companyId, args, { uid: ctx.uid, email: ctx.email })
+      )
+  );
+
+  // 21. unreconcile_bank_transaction
+  server.registerTool(
+    "unreconcile_bank_transaction",
+    {
+      title: "Desconciliar Movimiento Bancario",
+      description:
+        "Revierte la conciliación de un movimiento bancario: devuelve facturas/remisiones/gastos/CFDIs a su estado pendiente, cancela pagos/pólizas vinculados para evitar saldos fantasma o deshace traspasos entre cuentas.",
+      inputSchema: {
+        bankAccountId: z.string().min(1).describe("ID de la cuenta bancaria."),
+        transactionId: z.string().min(1).describe("ID del movimiento bancario conciliado."),
+        reason: z.string().max(500).optional().describe("Motivo opcional de la desconciliación."),
+      },
+      annotations: {
+        readOnlyHint: false,
+        destructiveHint: true,
+        idempotentHint: false,
+        openWorldHint: false,
+      },
+    },
+    async (args, extra) =>
+      withWriteAudit("unreconcile_bank_transaction", args, extra.authInfo, reconciliationWritePolicy(), (ctx) =>
+        unreconcileBankTransactionServer(db, ctx.companyId, args, { uid: ctx.uid, email: ctx.email })
+      )
   );
 
   return server;

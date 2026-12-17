@@ -110,6 +110,9 @@ gcloud builds submit `
   --config="mcp-server/cloudbuild.yaml" `
   --substitutions="_IMAGE_URI=$ImageUri" `
   .
+if ($LASTEXITCODE -ne 0) {
+  throw "Fallo la construccion de la imagen en Cloud Build."
+}
 
 Write-Host "==> Desplegando en Cloud Run ($ServiceName)..." -ForegroundColor Cyan
 gcloud run deploy $ServiceName `
@@ -124,6 +127,9 @@ gcloud run deploy $ServiceName `
   --max-instances="5" `
   --set-secrets="OAUTH_SIGNING_SECRET=${SecretName}:latest" `
   --set-env-vars="NODE_ENV=production,ALLOWED_EMAIL_DOMAIN=ordendelascosas.com,FIREBASE_PROJECT_ID=$ProjectId,FIREBASE_STORAGE_BUCKET=$FirebaseStorageBucket,FIREBASE_WEB_PROJECT_ID=$FirebaseWebProjectId,FIREBASE_WEB_API_KEY=$FirebaseWebApiKey,FIREBASE_WEB_AUTH_DOMAIN=$FirebaseWebAuthDomain"
+if ($LASTEXITCODE -ne 0) {
+  throw "Fallo el despliegue en Cloud Run."
+}
 
 $ServiceUrl = (gcloud run services describe $ServiceName --project=$ProjectId --region=$Region --format="value(status.url)").Trim()
 if (-not $ServiceUrl) {

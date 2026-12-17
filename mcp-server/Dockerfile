@@ -15,6 +15,8 @@ COPY src/lib/intelligence ./src/lib/intelligence
 COPY src/lib/data/otros_ventas_mapping.ts ./src/lib/data/otros_ventas_mapping.ts
 COPY src/lib/utils/discountEngine.ts ./src/lib/utils/discountEngine.ts
 COPY src/lib/utils/clientNumber.ts ./src/lib/utils/clientNumber.ts
+COPY src/lib/cfdi/parseInvoiceItems.ts ./src/lib/cfdi/parseInvoiceItems.ts
+COPY src/lib/services/bankTransactionMatcher.ts ./src/lib/services/bankTransactionMatcher.ts
 COPY src/types/bank.ts ./src/types/bank.ts
 COPY mcp-server/tsconfig.json ./mcp-server/tsconfig.json
 COPY mcp-server/src ./mcp-server/src

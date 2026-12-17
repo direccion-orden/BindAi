@@ -16,6 +16,8 @@
     "tests/**/*.ts",
     "../src/lib/intelligence/**/*.ts",
     "../src/lib/utils/discountEngine.ts",
-    "../src/lib/utils/clientNumber.ts"
+    "../src/lib/utils/clientNumber.ts",
+    "../src/lib/cfdi/parseInvoiceItems.ts",
+    "../src/lib/services/bankTransactionMatcher.ts"
   ]
 }

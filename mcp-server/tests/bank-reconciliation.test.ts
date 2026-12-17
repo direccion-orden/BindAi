@@ -559,4 +559,60 @@ describe("Bank Reconciliation MCP Tools", () => {
     const html = await authPageRes.text();
     assert.match(html, /erp:reconciliation:write/);
   });
+
+  it("does not label $61.11 as 'Importe exacto' for a $61.08 tx nor match $61.11 as a transfer", async () => {
+    mockData.store.expenses_inbox["cfdi-6111"] = {
+      invoiceNumber: "B-6111",
+      emisorName: "Otro Proveedor",
+      total: 61.11,
+      paidAmount: 0,
+      status: "pending",
+      date: "2026-12-01",
+      concept: "Cargo menor",
+    };
+    mockData.txStore["ba-bbva"]["tx-6108"] = {
+      date: "2026-12-16",
+      concept: "CARGO DIVERSO 61.08",
+      reference: "REF-6108",
+      amount: -61.08,
+      type: "EXPENSE",
+      reconciled: false,
+    };
+    mockData.txStore["ba-santander"]["tx-6111-other"] = {
+      date: "2026-12-10",
+      concept: "ABONO OTRO BANCO",
+      reference: "REF-999",
+      amount: 61.11,
+      type: "INCOME",
+      reconciled: false,
+    };
+
+    const token = await mintOAuthToken(baseUrl);
+    const transport = new StreamableHTTPClientTransport(new URL(`${baseUrl}/mcp`), {
+      requestInit: { headers: { Authorization: `Bearer ${token}` } },
+    });
+    const client = new Client({ name: "precision-client", version: "1.0.0" });
+    await client.connect(transport);
+
+    const res = await client.callTool({
+      name: "find_reconciliation_candidates",
+      arguments: {
+        bankAccountId: "ba-bbva",
+        transactionId: "tx-6108",
+        includeCatalogs: false,
+      },
+    });
+    assert.notEqual(res.isError, true);
+    const parsed = JSON.parse(((res.content as { text?: string }[])[0]?.text || "{}")) as { data: any };
+
+    const doc6111 = parsed.data.documentCandidates.find((d: any) => d.id === "cfdi-6111");
+    assert.ok(doc6111);
+    assert.equal(doc6111.reasons.includes("Importe exacto"), false);
+    assert.ok(doc6111.reasons.some((r: string) => r.includes("dif. $0.03")));
+
+    const badTransfer = parsed.data.transferCandidates.find((t: any) => t.id === "tx-6111-other");
+    assert.equal(badTransfer, undefined);
+
+    await client.close();
+  });
 });

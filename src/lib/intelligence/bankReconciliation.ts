@@ -505,13 +505,16 @@ function scoreCandidateMatch(
   let score = 0;
   const reasons: string[] = [];
 
-  const diff = Math.abs(cand.amount - tx.absAmount);
-  if (diff <= 0.05) {
+  const diff = roundMoney(Math.abs(cand.amount - tx.absAmount));
+  if (diff < 0.01) {
     score += 55;
     reasons.push("Importe exacto");
+  } else if (diff <= 0.05) {
+    score += 46;
+    reasons.push(`Importe cercano (dif. $${diff.toFixed(2)})`);
   } else if (diff <= 1.0) {
-    score += 42;
-    reasons.push("Importe casi exacto (<= $1.00)");
+    score += 40;
+    reasons.push(`Importe casi exacto (dif. $${diff.toFixed(2)})`);
   } else if (tx.absAmount > 0 && diff / tx.absAmount <= 0.05) {
     score += 25;
     reasons.push("Diferencia de importe <= 5%");
@@ -787,25 +790,18 @@ export async function findReconciliationCandidates(
       // Must be opposite sign
       if ((amt >= 0 && otherAmt >= 0) || (amt < 0 && otherAmt < 0)) continue;
       const otherAbs = roundMoney(Math.abs(otherAmt));
-      const diff = Math.abs(otherAbs - absAmount);
-      if (diff > 1.0) continue;
+      const diff = roundMoney(Math.abs(otherAbs - absAmount));
+      if (diff >= 0.01) continue;
 
       const otherDate = getTxIsoDate(other);
       const days =
         /^\d{4}-\d{2}-\d{2}$/.test(isoDate) && /^\d{4}-\d{2}-\d{2}$/.test(otherDate)
           ? Math.abs(daysBetweenISO(otherDate, isoDate))
           : 99;
-      if (days > 14) continue;
+      if (days > 7) continue;
 
-      const reasons: string[] = [];
-      let score = 0;
-      if (diff <= 0.05) {
-        score += 65;
-        reasons.push("Monto contraparte exacto");
-      } else {
-        score += 45;
-        reasons.push("Monto contraparte casi exacto (<= $1.00)");
-      }
+      const reasons: string[] = ["Monto contraparte exacto"];
+      let score = 65;
       if (days <= 2) {
         score += 25;
         reasons.push(`Fecha cercana (${days} días)`);

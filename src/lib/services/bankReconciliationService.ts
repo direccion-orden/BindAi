@@ -104,11 +104,41 @@ export async function unreconcileBankTransaction(
           (expData.documentNumber && expData.documentNumber.startsWith("PROV-"))
         );
 
-        if (isProv) {
-          // Gasto provisional automático: al desconciliar se cancela para no dejar deuda fantasma ni duplicados
+        const linkedIds: string[] = Array.isArray(expData.linkedBankTransactionIds)
+          ? expData.linkedBankTransactionIds.map(String)
+          : [];
+        const remainingLinkedIds = linkedIds.filter((id) => id !== transaction.id);
+
+        if (isProv && remainingLinkedIds.length > 0) {
+          const currentAmount = Number(expData.amount || 0);
+          const currentPaid = Number(expData.paidAmount || currentAmount);
+          const newAmount = Math.max(0, Math.round((currentAmount - absAmount) * 100) / 100);
+          const newPaid = Math.max(0, Math.round((currentPaid - absAmount) * 100) / 100);
+
+          await updateDoc(expRef, {
+            amount: newAmount,
+            paidAmount: newPaid,
+            linkedBankTransactionId: remainingLinkedIds[0],
+            linkedBankTransactionIds: remainingLinkedIds,
+            groupedCount: remainingLinkedIds.length,
+            updatedAt: new Date().toISOString(),
+          });
+
+          const outSnap = await getDocs(query(collection(db, "companies", companyId, "outflows"), where("documentId", "==", docId)));
+          for (const oDoc of outSnap.docs) {
+            const oAmt = Number(oDoc.data().amount || 0);
+            await updateDoc(oDoc.ref, {
+              amount: Math.max(0, Math.round((oAmt - absAmount) * 100) / 100),
+              bankTransactionIds: remainingLinkedIds,
+            });
+          }
+        } else if (isProv) {
+          // Gasto provisional automático: al desconciliar por completo se cancela para no dejar deuda fantasma ni duplicados
           await updateDoc(expRef, {
             status: "cancelado",
             paidAmount: 0,
+            linkedBankTransactionIds: [],
+            groupedCount: 0,
             cancelledAt: new Date().toISOString(),
             cancelledReason: "Desconciliación bancaria",
           });
@@ -126,11 +156,29 @@ export async function unreconcileBankTransaction(
           }
         } else {
           const currentPaid = expData.paidAmount || 0;
-          const newPaid = Math.max(0, currentPaid - absAmount);
-          await updateDoc(expRef, {
+          const newPaid = Math.max(0, Math.round((currentPaid - absAmount) * 100) / 100);
+          const updates: Record<string, any> = {
             paidAmount: newPaid,
             status: "pending",
-          });
+          };
+          if (linkedIds.length > 0) {
+            updates.linkedBankTransactionIds = remainingLinkedIds;
+            updates.linkedBankTransactionId = remainingLinkedIds[0] || null;
+            updates.groupedCount = remainingLinkedIds.length;
+          }
+          await updateDoc(expRef, updates);
+
+          if (expData.satInvoiceId) {
+            const satRef = doc(db, "companies", companyId, "expenses_inbox", expData.satInvoiceId);
+            const satSnap = await getDoc(satRef);
+            if (satSnap.exists()) {
+              const satPaid = Number(satSnap.data().paidAmount || 0);
+              await updateDoc(satRef, {
+                paidAmount: Math.max(0, Math.round((satPaid - absAmount) * 100) / 100),
+                status: "pending",
+              });
+            }
+          }
         }
       }
     } catch (e) {

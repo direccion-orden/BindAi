@@ -9,6 +9,9 @@ export interface ServerConfig {
   salesOrderWriteAllowedRoles: string[];
   enablePaymentEvidenceWrite: boolean;
   paymentEvidenceWriteAllowedEmails: string[];
+  enableBankReconciliationWrite: boolean;
+  bankReconciliationWriteAllowedEmails: string[];
+  bankReconciliationWriteAllowedRoles: string[];
   firebaseProjectId?: string;
   firebaseStorageBucket: string;
   firebaseClientEmail?: string;
@@ -69,6 +72,24 @@ export function loadConfig(): ServerConfig {
     .map((s) => s.trim().toLowerCase())
     .filter(Boolean);
 
+  const rawReconcileToggle = cleanEnv(process.env.MCP_ENABLE_BANK_RECONCILIATION_WRITE).toLowerCase();
+  const enableBankReconciliationWrite =
+    rawReconcileToggle !== "false" && rawReconcileToggle !== "0";
+
+  const bankReconciliationWriteAllowedEmails = cleanEnv(
+    process.env.MCP_RECONCILIATION_WRITE_ALLOWED_EMAILS
+  )
+    .split(",")
+    .map((s) => s.trim().toLowerCase())
+    .filter(Boolean);
+
+  const bankReconciliationWriteAllowedRoles = cleanEnv(
+    process.env.MCP_RECONCILIATION_WRITE_ALLOWED_ROLES
+  )
+    .split(",")
+    .map((s) => s.trim().toLowerCase())
+    .filter(Boolean);
+
   const firebaseProjectId = cleanEnv(process.env.FIREBASE_PROJECT_ID) || undefined;
   const firebaseWebProjectId =
     cleanEnv(process.env.FIREBASE_WEB_PROJECT_ID) || firebaseProjectId || "";
@@ -88,6 +109,9 @@ export function loadConfig(): ServerConfig {
     salesOrderWriteAllowedRoles,
     enablePaymentEvidenceWrite,
     paymentEvidenceWriteAllowedEmails,
+    enableBankReconciliationWrite,
+    bankReconciliationWriteAllowedEmails,
+    bankReconciliationWriteAllowedRoles,
     firebaseProjectId,
     firebaseStorageBucket,
     firebaseClientEmail: cleanEnv(process.env.FIREBASE_CLIENT_EMAIL) || undefined,

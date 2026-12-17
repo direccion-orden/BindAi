@@ -62,6 +62,7 @@ export function createApp(deps: AppDependencies): Express {
     const writableModules = [
       ...(config.enableSalesOrderWrite ? ["ventas.pedidos"] : []),
       ...(config.enablePaymentEvidenceWrite ? ["ventas.evidencias_pago"] : []),
+      ...(config.enableBankReconciliationWrite ? ["bancos.conciliacion"] : []),
     ];
     res.json({
       status: "ok",

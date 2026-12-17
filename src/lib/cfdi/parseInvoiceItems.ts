@@ -33,17 +33,17 @@ export function decodeBase64ToUtf8(base64: string): string {
   if (!base64) return "";
   try {
     const cleanBase64 = base64.trim().replace(/\s/g, "");
-    if (typeof window !== "undefined" && typeof atob === "function") {
+    if (typeof Buffer !== "undefined") {
+      return Buffer.from(cleanBase64, "base64").toString("utf8");
+    } else if (typeof atob === "function") {
       const binaryString = atob(cleanBase64);
       const bytes = new Uint8Array(binaryString.length);
       for (let i = 0; i < binaryString.length; i++) {
         bytes[i] = binaryString.charCodeAt(i);
       }
       return new TextDecoder("utf-8").decode(bytes);
-    } else if (typeof Buffer !== "undefined") {
-      return Buffer.from(cleanBase64, "base64").toString("utf8");
     }
-    return atob(cleanBase64);
+    return "";
   } catch (e) {
     try {
       if (typeof atob === "function") return atob(base64);

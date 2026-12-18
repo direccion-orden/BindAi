@@ -18,6 +18,7 @@
     "../src/lib/utils/discountEngine.ts",
     "../src/lib/utils/clientNumber.ts",
     "../src/lib/cfdi/parseInvoiceItems.ts",
-    "../src/lib/services/bankTransactionMatcher.ts"
+    "../src/lib/services/bankTransactionMatcher.ts",
+    "../src/lib/services/reconciliationMatchingCore.ts"
   ]
 }

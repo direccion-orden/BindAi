@@ -550,6 +550,63 @@ export interface CandidateMatchItem {
   mismatchWarnings: string[];
 }
 
+export interface CandidateAnticipoItem {
+  candidateKind: "anticipo";
+  collection: "anticipos";
+  id: string;
+  folio: string;
+  clientId: string | null;
+  clientName: string;
+  date: string;
+  amount: number;
+  balance: number;
+  status: string;
+  requiresApplication: boolean;
+  appliedToDocNumbers: string[];
+  paymentEvidenceId: string | null;
+  bankAccountId: string | null;
+  score: number;
+  isStrongMatch: boolean;
+  reasons: string[];
+  mismatchWarnings: string[];
+}
+
+export interface CandidateExistingPaymentItem {
+  candidateKind: "existing_payment";
+  collection: "payments";
+  id: string;
+  clientId: string | null;
+  clientName: string;
+  date: string;
+  amount: number;
+  documentId: string | null;
+  documentType: string | null;
+  documentNumber: string | null;
+  anticipoId: string | null;
+  bankAccountId: string | null;
+  method: string;
+  reference: string;
+  score: number;
+  isStrongMatch: boolean;
+  reasons: string[];
+  mismatchWarnings: string[];
+}
+
+export interface CandidatePaymentEvidenceItem {
+  candidateKind: "payment_evidence";
+  collection: "payment_evidences";
+  id: string;
+  clientId: string | null;
+  clientName: string;
+  date: string;
+  amount: number;
+  status: string;
+  linkedAnticipoId: string | null;
+  linkedAnticipoFolio: number | null;
+  canApplyDirectly: false;
+  actionHint: string;
+}
+
 export interface FindReconciliationCandidatesData {
   transaction: {
     id: string;
@@ -567,6 +624,9 @@ export interface FindReconciliationCandidatesData {
     gatewayName: string | null;
   };
   documentCandidates: CandidateMatchItem[];
+  anticipoCandidates: CandidateAnticipoItem[];
+  existingPaymentCandidates: CandidateExistingPaymentItem[];
+  paymentEvidenceCandidates: CandidatePaymentEvidenceItem[];
   transferCandidates: CandidateMatchItem[];
   batchSuggestion: GatewayBatchSuggestion | null;
   catalogs?: {
@@ -628,6 +688,9 @@ export async function findReconciliationCandidates(
   let scanned = bankAccounts.length + 1 + accounts.length + locations.length + vendors.length;
 
   const docCandidates: CandidateMatchItem[] = [];
+  const anticipoCandidates: CandidateAnticipoItem[] = [];
+  const existingPaymentCandidates: CandidateExistingPaymentItem[] = [];
+  const paymentEvidenceCandidates: CandidatePaymentEvidenceItem[] = [];
   const batchPool: BatchCandidateDoc[] = [];
   const warnings: string[] = [];
   if (gatewayInfo.isGateway) {
@@ -637,11 +700,221 @@ export async function findReconciliationCandidates(
   }
 
   if (!isCharge) {
-    const [facturas, remisiones] = await Promise.all([
+    const [facturas, remisiones, anticipos, paymentsAll, evidencesAll] = await Promise.all([
       fetchCompanyCollection(db, companyId, "facturas", 0),
       fetchCompanyCollection(db, companyId, "remisiones", 0),
+      fetchCompanyCollection(db, companyId, "anticipos", 0),
+      fetchCompanyCollection(db, companyId, "payments", 0),
+      fetchCompanyCollection(db, companyId, "payment_evidences", 0),
     ]);
-    scanned += facturas.length + remisiones.length;
+    scanned +=
+      facturas.length +
+      remisiones.length +
+      anticipos.length +
+      paymentsAll.length +
+      evidencesAll.length;
+
+    const anticipoAmountTol = Math.max(0.05, absAmount * 0.02);
+
+    for (const ant of anticipos) {
+      const antSt = String(ant.status || "").trim().toLowerCase();
+      if (isCancelledStatus(antSt)) continue;
+      if (ant.bankTransactionId) continue;
+
+      const totalAmt = roundMoney(toNumber(ant.amount, 0));
+      const balanceAmt = roundMoney(toNumber(ant.balance, 0));
+      if (totalAmt < 0.01) continue;
+
+      const folioStr = ant.folio !== undefined && ant.folio !== null
+        ? `ANT-${String(ant.folio).padStart(4, "0")}`
+        : ant.id;
+      const party = String(ant.clientName || "Cliente");
+      const candDate = normalizeDate(ant.receivedAt ?? ant.date ?? ant.createdAt, "");
+      const scored = scoreDocumentCandidate({
+        txAbsAmount: absAmount,
+        txIsoDate: isoDate,
+        txConcept: concept,
+        txReference: reference,
+        bankAccountName,
+        candAmount: totalAmt,
+        candIsoDate: candDate,
+        candPartyName: party,
+        candDocNum: folioStr,
+      });
+
+      const exactAmtWindow =
+        scored.amountDiff <= anticipoAmountTol &&
+        (scored.daysDiff === null || scored.daysDiff <= 15);
+      const shouldShow =
+        scored.isStrongMatch ||
+        (!scored.hasBankConflict && exactAmtWindow) ||
+        (includeWeak && scored.hasNonDateEvidence && scored.amountDiff <= Math.max(1, absAmount * 0.05));
+      if (!shouldShow) continue;
+
+      let score = scored.score;
+      const reasons = [...scored.reasons];
+      if (ant.bankAccountId && String(ant.bankAccountId) === input.bankAccountId) {
+        score = Math.min(100, score + 15);
+        reasons.push("Misma cuenta bancaria registrada en el anticipo");
+      }
+      const apps = Array.isArray(ant.applications) ? ant.applications : [];
+      const appliedToDocNumbers = apps
+        .map((a: any) => String(a?.erpDocumentNumber || a?.erpDocumentId || ""))
+        .filter(Boolean);
+      if (balanceAmt <= 0.01) {
+        reasons.push(
+          appliedToDocNumbers.length > 0
+            ? `Anticipo ya aplicado a ${appliedToDocNumbers.join(", ")}; conciliar sin duplicar cobro`
+            : "Anticipo ya aplicado; vincular con el banco sin crear pago nuevo"
+        );
+      } else {
+        reasons.push(`Anticipo con saldo disponible $${balanceAmt.toFixed(2)} (puede aplicarse y vincularse)`);
+      }
+
+      anticipoCandidates.push({
+        candidateKind: "anticipo",
+        collection: "anticipos",
+        id: ant.id,
+        folio: folioStr,
+        clientId: ant.clientId ? String(ant.clientId) : null,
+        clientName: party,
+        date: candDate,
+        amount: totalAmt,
+        balance: balanceAmt,
+        status: String(ant.status || "pending"),
+        requiresApplication: balanceAmt > 0.01,
+        appliedToDocNumbers,
+        paymentEvidenceId: ant.paymentEvidenceId ? String(ant.paymentEvidenceId) : null,
+        bankAccountId: ant.bankAccountId ? String(ant.bankAccountId) : null,
+        score,
+        isStrongMatch:
+          scored.isStrongMatch ||
+          (!scored.hasBankConflict &&
+            scored.amountDiff < 0.01 &&
+            (scored.daysDiff === null || scored.daysDiff <= 7) &&
+            Boolean(ant.bankAccountId && String(ant.bankAccountId) === input.bankAccountId)),
+        reasons,
+        mismatchWarnings: scored.mismatchWarnings,
+      });
+    }
+
+    for (const pm of paymentsAll) {
+      if (isCancelledStatus(pm.status)) continue;
+      if (pm.bankTransactionId) continue;
+      if (String(pm.documentType || "") === "ingreso_directo") continue;
+
+      const pAmt = roundMoney(toNumber(pm.amount, 0));
+      if (pAmt < 0.01) continue;
+
+      const party = String(pm.clientName || "Cliente");
+      const docNum = String(pm.documentNumber || pm.id);
+      const candDate = normalizeDate(pm.date ?? pm.createdAt, "");
+      const scored = scoreDocumentCandidate({
+        txAbsAmount: absAmount,
+        txIsoDate: isoDate,
+        txConcept: concept,
+        txReference: reference,
+        bankAccountName,
+        candAmount: pAmt,
+        candIsoDate: candDate,
+        candPartyName: party,
+        candDocNum: docNum,
+      });
+
+      const exactAmtWindow =
+        scored.amountDiff < 0.01 &&
+        (scored.daysDiff === null || scored.daysDiff <= 15);
+      if (!scored.isStrongMatch && !(!scored.hasBankConflict && exactAmtWindow)) continue;
+
+      let score = scored.score;
+      const reasons = [...scored.reasons];
+      if (pm.bankAccountId && String(pm.bankAccountId) === input.bankAccountId) {
+        score = Math.min(100, score + 15);
+        reasons.push("Misma cuenta bancaria en el pago");
+      }
+      if (pm.anticipoId) {
+        reasons.push(`Generado por aplicación de anticipo (${String(pm.anticipoId)})`);
+      } else {
+        reasons.push("Cobro preexistente en ERP sin conciliar en banco (vincular sin duplicar)");
+      }
+
+      existingPaymentCandidates.push({
+        candidateKind: "existing_payment",
+        collection: "payments",
+        id: pm.id,
+        clientId: pm.clientId ? String(pm.clientId) : null,
+        clientName: party,
+        date: candDate,
+        amount: pAmt,
+        documentId: pm.documentId ? String(pm.documentId) : null,
+        documentType: pm.documentType ? String(pm.documentType) : null,
+        documentNumber: pm.documentNumber ? String(pm.documentNumber) : null,
+        anticipoId: pm.anticipoId ? String(pm.anticipoId) : null,
+        bankAccountId: pm.bankAccountId ? String(pm.bankAccountId) : null,
+        method: String(pm.method || "Transferencia"),
+        reference: String(pm.reference || ""),
+        score,
+        isStrongMatch: scored.isStrongMatch,
+        reasons,
+        mismatchWarnings: scored.mismatchWarnings,
+      });
+    }
+
+    for (const ev of evidencesAll) {
+      const evSt = String(ev.status || "").trim().toLowerCase();
+      if (isCancelledStatus(evSt) || ev.bankTransactionId) continue;
+      if (evSt !== "available" && evSt !== "linked") continue;
+
+      const evAmt = roundMoney(toNumber(ev.amount, 0));
+      if (evAmt < 0.01) continue;
+      const candDate = normalizeDate(ev.date ?? ev.createdAt, "");
+      const party = String(ev.clientName || "Cliente");
+      const scored = scoreDocumentCandidate({
+        txAbsAmount: absAmount,
+        txIsoDate: isoDate,
+        txConcept: concept,
+        txReference: reference,
+        bankAccountName,
+        candAmount: evAmt,
+        candIsoDate: candDate,
+        candPartyName: party,
+        candDocNum: ev.id,
+      });
+
+      const exactAmtWindow =
+        scored.amountDiff < 0.01 &&
+        (scored.daysDiff === null || scored.daysDiff <= 15);
+      if (!scored.isStrongMatch && !exactAmtWindow) continue;
+
+      const linkedTo = (ev.linkedTo && typeof ev.linkedTo === "object" ? ev.linkedTo : {}) as Record<string, unknown>;
+      const linkedAnticipoId = linkedTo.anticipoId ? String(linkedTo.anticipoId) : null;
+      const linkedAnticipoFolio =
+        typeof linkedTo.anticipoFolio === "number" ? linkedTo.anticipoFolio : null;
+
+      paymentEvidenceCandidates.push({
+        candidateKind: "payment_evidence",
+        collection: "payment_evidences",
+        id: ev.id,
+        clientId: ev.clientId ? String(ev.clientId) : null,
+        clientName: party,
+        date: candDate,
+        amount: evAmt,
+        status: evSt,
+        linkedAnticipoId,
+        linkedAnticipoFolio,
+        canApplyDirectly: false,
+        actionHint:
+          evSt === "available"
+            ? "Evidencia disponible sin anticipo: NO se puede aplicar directamente como pago; primero debe convertirse en anticipo en el ERP."
+            : `Evidencia ligada al anticipo ${linkedAnticipoFolio ? `ANT-${String(linkedAnticipoFolio).padStart(4, "0")}` : linkedAnticipoId || ""}; concilia vinculando ese anticipo.`,
+      });
+    }
+
+    if (anticipoCandidates.length > 0 || existingPaymentCandidates.length > 0 || paymentEvidenceCandidates.length > 0) {
+      warnings.push(
+        "Se detectaron anticipos, pagos o evidencias preexistentes para este importe/fecha. Valídalos antes de crear un ingreso nuevo para evitar duplicar cobros."
+      );
+    }
 
     for (const f of facturas) {
       const st = String(f.status || "").trim().toLowerCase();
@@ -954,6 +1227,8 @@ export async function findReconciliationCandidates(
   }
 
   docCandidates.sort((a, b) => b.score - a.score || a.date.localeCompare(b.date));
+  anticipoCandidates.sort((a, b) => b.score - a.score || a.date.localeCompare(b.date));
+  existingPaymentCandidates.sort((a, b) => b.score - a.score || a.date.localeCompare(b.date));
   transferCandidates.sort((a, b) => b.score - a.score);
 
   const includeCatalogs = input.includeCatalogs ?? true;
@@ -982,6 +1257,9 @@ export async function findReconciliationCandidates(
         gatewayName: gatewayInfo.gatewayName,
       },
       documentCandidates: docCandidates.slice(0, limit),
+      anticipoCandidates: anticipoCandidates.slice(0, limit),
+      existingPaymentCandidates: existingPaymentCandidates.slice(0, limit),
+      paymentEvidenceCandidates: paymentEvidenceCandidates.slice(0, limit),
       transferCandidates: transferCandidates.slice(0, 10),
       batchSuggestion,
       ...(includeCatalogs
@@ -1021,9 +1299,12 @@ export async function findReconciliationCandidates(
 export interface ReconcileBankTransactionInput {
   bankAccountId: string;
   transactionIds: string[];
-  mode: "match" | "direct" | "transfer";
+  mode: "match" | "direct" | "transfer" | "link_anticipo" | "link_payment";
   documentIds?: string[];
-  documentCollection?: "facturas" | "remisiones" | "expenses" | "expenses_inbox";
+  documentCollection?: "facturas" | "remisiones" | "expenses" | "expenses_inbox" | "anticipos" | "payments";
+  anticipoId?: string;
+  existingPaymentIds?: string[];
+  allowNewPaymentIfPreexisting?: boolean;
   accountingAccountId?: string;
   locationId?: string;
   costCenterId?: string | null;
@@ -1037,15 +1318,82 @@ export interface ReconcileBankTransactionInput {
 }
 
 export interface ReconcileBankTransactionResultData {
-  mode: "match" | "direct" | "transfer";
+  mode: "match" | "direct" | "transfer" | "link_anticipo" | "link_payment";
   bankAccountId: string;
   reconciledTransactionIds: string[];
   createdPaymentIds: string[];
+  linkedPaymentIds?: string[];
+  linkedAnticipoId?: string | null;
   createdOutflowIds: string[];
   createdExpenseId: string | null;
   createdJournalEntryIds: string[];
   matchedDocumentIds: string[];
   deduplicated: boolean;
+}
+
+async function detectInflowPreexistenceMessage(
+  db: Firestore,
+  companyId: string,
+  bankAccountId: string,
+  tx: RawRecord,
+  targetClientId?: string | null
+): Promise<string | null> {
+  const txAbs = roundMoney(Math.abs(toNumber(tx.amount, 0)));
+  const txIso = getTxIsoDate(tx);
+  const [anticipos, payments, evidences] = await Promise.all([
+    fetchCompanyCollection(db, companyId, "anticipos", 0),
+    fetchCompanyCollection(db, companyId, "payments", 0),
+    fetchCompanyCollection(db, companyId, "payment_evidences", 0),
+  ]);
+
+  const inWindow = (rawDate: unknown) => {
+    const d = normalizeDate(rawDate, "");
+    if (!txIso || !/^\d{4}-\d{2}-\d{2}$/.test(d)) return true;
+    return Math.abs(daysBetweenISO(d, txIso)) <= 15;
+  };
+  const sameClient = (cid: unknown) =>
+    !targetClientId || !cid || String(cid) === String(targetClientId);
+
+  const matchingAnticipo = anticipos.find((a) => {
+    if (isCancelledStatus(a.status) || a.bankTransactionId) return false;
+    const amt = roundMoney(toNumber(a.amount, 0));
+    if (Math.abs(amt - txAbs) > 0.05) return false;
+    if (!inWindow(a.receivedAt ?? a.date ?? a.createdAt)) return false;
+    return sameClient(a.clientId) || String(a.bankAccountId || "") === bankAccountId;
+  });
+  if (matchingAnticipo) {
+    const folioStr =
+      matchingAnticipo.folio !== undefined && matchingAnticipo.folio !== null
+        ? `ANT-${String(matchingAnticipo.folio).padStart(4, "0")}`
+        : matchingAnticipo.id;
+    return `Preexistencia detectada: ya existe el anticipo '${folioStr}' (id: ${matchingAnticipo.id}, cliente: ${String(matchingAnticipo.clientName || "Cliente")}, monto: $${toNumber(matchingAnticipo.amount, 0).toFixed(2)}, estatus: ${String(matchingAnticipo.status || "")}) sin conciliar con el banco. Usa mode='link_anticipo' con anticipoId='${matchingAnticipo.id}' en lugar de crear un pago nuevo.`;
+  }
+
+  const matchingPayment = payments.find((p) => {
+    if (isCancelledStatus(p.status) || p.bankTransactionId) return false;
+    if (String(p.documentType || "") === "ingreso_directo") return false;
+    const amt = roundMoney(toNumber(p.amount, 0));
+    if (Math.abs(amt - txAbs) > 0.05) return false;
+    if (!inWindow(p.date ?? p.createdAt)) return false;
+    return sameClient(p.clientId) || String(p.bankAccountId || "") === bankAccountId;
+  });
+  if (matchingPayment) {
+    return `Preexistencia detectada: ya existe un cobro registrado en payments (id: ${matchingPayment.id}, cliente: ${String(matchingPayment.clientName || "Cliente")}, doc: ${String(matchingPayment.documentNumber || "")}, monto: $${toNumber(matchingPayment.amount, 0).toFixed(2)}) sin conciliar en banco. Usa mode='link_payment' con existingPaymentIds=['${matchingPayment.id}'] en lugar de duplicar el ingreso.`;
+  }
+
+  const availableEvidence = evidences.find((ev) => {
+    const evSt = String(ev.status || "").trim().toLowerCase();
+    if (evSt !== "available" || ev.bankTransactionId) return false;
+    const amt = roundMoney(toNumber(ev.amount, 0));
+    if (Math.abs(amt - txAbs) > 0.05) return false;
+    if (!inWindow(ev.date ?? ev.createdAt)) return false;
+    return sameClient(ev.clientId);
+  });
+  if (availableEvidence) {
+    return `Preexistencia detectada: existe la evidencia de pago disponible '${availableEvidence.id}' (cliente: ${String(availableEvidence.clientName || "Cliente")}, monto: $${toNumber(availableEvidence.amount, 0).toFixed(2)}) que aún no se convierte en anticipo. Una evidencia no puede aplicarse directamente como pago; debe convertirse primero en anticipo en el ERP antes de conciliarla.`;
+  }
+
+  return null;
 }
 
 export async function reconcileBankTransaction(
@@ -1398,7 +1746,16 @@ export async function reconcileBankTransaction(
       }
       matchedDocumentIds.push(expenseId);
     } else {
-      // Direct income
+      // Direct income — check preexistence first unless explicitly overridden
+      if (!input.allowNewPaymentIfPreexisting) {
+        for (const tx of txs) {
+          const preMsg = await detectInflowPreexistenceMessage(db, companyId, input.bankAccountId, tx);
+          if (preMsg) {
+            throw new Error(preMsg);
+          }
+        }
+      }
+
       for (let i = 0; i < txs.length; i++) {
         const tx = txs[i];
         const txAbs = roundMoney(Math.abs(toNumber(tx.amount, 0)));
@@ -1414,6 +1771,7 @@ export async function reconcileBankTransaction(
           documentNumber: `CONC-${tx.id.substring(0, 5)}`,
           clientName: input.description?.trim() || "Público en General / Varios",
           bankAccountId: input.bankAccountId,
+          bankTransactionId: tx.id,
           createdAt: nowIso,
           createdBy: actor.email,
         });
@@ -1461,6 +1819,7 @@ export async function reconcileBankTransaction(
           matchedDocumentId: selectedAccount.id,
           matchedDocumentType: "ingreso_directo",
           accountingAccountId: selectedAccount.id,
+          createdPaymentIds: [paymentId],
           reconciledBy: actor.email,
           reconciledVia: "mcp",
           ...(input.idempotencyKey ? { idempotencyKey: input.idempotencyKey } : {}),
@@ -1484,6 +1843,383 @@ export async function reconcileBankTransaction(
         deduplicated: false,
       },
       txs.length + 2,
+      warnings
+    );
+  }
+
+  // Link pre-existing anticipo (applied or pending) without creating duplicate revenue
+  const resolvedAnticipoId =
+    input.anticipoId?.trim() ||
+    (input.documentCollection === "anticipos" ? (input.documentIds?.[0] || "").trim() : "");
+  if (input.mode === "link_anticipo" || (input.mode === "match" && resolvedAnticipoId)) {
+    if (isCharge) {
+      throw new Error("La vinculación de anticipos solo aplica a abonos bancarios (> 0).");
+    }
+    if (uniqueTxIds.length !== 1) {
+      throw new Error("La vinculación de un anticipo solo acepta 1 movimiento bancario por operación.");
+    }
+    if (!resolvedAnticipoId) {
+      throw new Error("Debes indicar 'anticipoId' para vincular un anticipo preexistente.");
+    }
+
+    const antRef = companyRef.collection("anticipos").doc(resolvedAnticipoId);
+    const antSnap = await antRef.get();
+    if (!antSnap.exists) {
+      throw new Error(`No se encontró el anticipo '${resolvedAnticipoId}'.`);
+    }
+    const antData = antSnap.data() || {};
+    if (isCancelledStatus(antData.status)) {
+      throw new Error(`El anticipo '${resolvedAnticipoId}' está cancelado.`);
+    }
+    if (antData.bankTransactionId && String(antData.bankTransactionId) !== uniqueTxIds[0]) {
+      throw new Error(
+        `El anticipo '${resolvedAnticipoId}' ya está conciliado con el movimiento '${String(antData.bankTransactionId)}'.`
+      );
+    }
+
+    const tx = txs[0];
+    const txAbs = roundMoney(Math.abs(toNumber(tx.amount, 0)));
+    const txDate = getTxIsoDate(tx) || getMexicoTodayISO();
+    const folioNum = antData.folio;
+    const folioStr =
+      folioNum !== undefined && folioNum !== null ? `ANT-${String(folioNum).padStart(4, "0")}` : antSnap.id;
+    let antBalance = roundMoney(toNumber(antData.balance, 0));
+    const antApplications: any[] = Array.isArray(antData.applications) ? [...antData.applications] : [];
+    const targetDocIds = Array.from(
+      new Set((input.documentIds || []).filter((id) => id && id !== resolvedAnticipoId))
+    );
+
+    const linkedPaymentIds: string[] = [];
+    const touchedDocIds: string[] = [];
+    const touchedDocNums: string[] = [];
+    let createdApplication = false;
+
+    const existingAntPaysSnap = await companyRef
+      .collection("payments")
+      .where("anticipoId", "==", resolvedAnticipoId)
+      .get();
+
+    for (const ep of existingAntPaysSnap.docs) {
+      const epData = ep.data();
+      if (isCancelledStatus(epData.status)) continue;
+      await ep.ref.update({
+        bankTransactionId: tx.id,
+        bankAccountId: input.bankAccountId,
+        bankReconciled: true,
+        reconciledAt: nowIso,
+      });
+      linkedPaymentIds.push(ep.id);
+      if (epData.documentId) touchedDocIds.push(String(epData.documentId));
+      if (epData.documentNumber) touchedDocNums.push(String(epData.documentNumber));
+    }
+
+    // Also resolve remisiones linked to existing order/doc applications on the anticipo
+    for (const app of antApplications) {
+      const appDocId = String(app?.erpDocumentId || "");
+      if (!appDocId) continue;
+      const appRemSnap = await companyRef.collection("remisiones").doc(appDocId).get();
+      if (appRemSnap.exists && !isCancelledStatus(appRemSnap.data()?.status)) {
+        await appRemSnap.ref.update({
+          bankReconciled: true,
+          reconciledBankTxId: tx.id,
+          reconciledBankAccountId: input.bankAccountId,
+          reconciledAt: nowIso,
+        });
+        if (!touchedDocIds.includes(appDocId)) touchedDocIds.push(appDocId);
+        const rn = String(appRemSnap.data()?.remissionNumber || appDocId);
+        if (!touchedDocNums.includes(rn)) touchedDocNums.push(rn);
+      } else {
+        const orderRems = await companyRef.collection("remisiones").where("orderId", "==", appDocId).get();
+        for (const orDoc of orderRems.docs) {
+          if (isCancelledStatus(orDoc.data()?.status)) continue;
+          await orDoc.ref.update({
+            bankReconciled: true,
+            reconciledBankTxId: tx.id,
+            reconciledBankAccountId: input.bankAccountId,
+            reconciledAt: nowIso,
+          });
+          if (!touchedDocIds.includes(orDoc.id)) touchedDocIds.push(orDoc.id);
+          const rn = String(orDoc.data()?.remissionNumber || orDoc.id);
+          if (!touchedDocNums.includes(rn)) touchedDocNums.push(rn);
+        }
+      }
+    }
+
+    // If caller passed target documentIds AND anticipo still has available balance, apply it atomically
+    for (const dId of targetDocIds) {
+      let col: "remisiones" | "facturas" | "pedidos" | null = null;
+      let docSnap: FirebaseFirestore.DocumentSnapshot | null = null;
+      for (const c of ["remisiones", "facturas", "pedidos"] as const) {
+        const s = await companyRef.collection(c).doc(dId).get();
+        if (s.exists) {
+          col = c;
+          docSnap = s;
+          break;
+        }
+      }
+      if (!col || !docSnap) {
+        throw new Error(`No se encontró el documento '${dId}' para vincular con '${folioStr}'.`);
+      }
+      const dData = docSnap.data() || {};
+      if (isCancelledStatus(dData.status)) {
+        throw new Error(`El documento '${dId}' está cancelado.`);
+      }
+      const docNum = String(dData.remissionNumber || dData.invoiceNumber || dData.orderNumber || docSnap.id);
+      const docTotal = roundMoney(toNumber(dData.totalAmount ?? dData.total, 0));
+      const docPaid = roundMoney(toNumber(dData.paidAmount, 0));
+      const docOutstanding = roundMoney(Math.max(0, docTotal - docPaid));
+
+      const alreadyCoveredByAnt =
+        linkedPaymentIds.length > 0 &&
+        (touchedDocIds.includes(docSnap.id) ||
+          (dData.orderId && antApplications.some((a) => String(a?.erpDocumentId || "") === String(dData.orderId))));
+
+      if (alreadyCoveredByAnt || docOutstanding < 0.01) {
+        await docSnap.ref.update({
+          bankReconciled: true,
+          reconciledBankTxId: tx.id,
+          reconciledBankAccountId: input.bankAccountId,
+          reconciledAt: nowIso,
+        });
+        if (!touchedDocIds.includes(docSnap.id)) touchedDocIds.push(docSnap.id);
+        if (!touchedDocNums.includes(docNum)) touchedDocNums.push(docNum);
+        continue;
+      }
+
+      if (antBalance < 0.01) {
+        throw new Error(
+          `El anticipo '${folioStr}' ya tiene balance $0.00 y no cubre el saldo pendiente de '${docNum}' ($${docOutstanding.toFixed(2)}).`
+        );
+      }
+
+      const applyAmt = roundMoney(Math.min(antBalance, docOutstanding));
+      const payId = crypto.randomUUID();
+      await companyRef.collection("payments").doc(payId).set({
+        amount: applyAmt,
+        date: txDate,
+        method: String(antData.paymentTermName || "Transferencia Electrónica"),
+        originalMethod: "Anticipo",
+        reference: `Aplicación de Anticipo ${folioStr} (${String(antData.paymentTermName || "Transferencia Electrónica")})`,
+        anticipoId: resolvedAnticipoId,
+        documentId: docSnap.id,
+        documentType: col === "facturas" ? "factura" : col === "pedidos" ? "pedido" : "remision",
+        documentNumber: docNum,
+        clientId: dData.clientId || antData.clientId || null,
+        clientName: String(dData.clientName || antData.clientName || "Cliente"),
+        bankAccountId: input.bankAccountId,
+        bankTransactionId: tx.id,
+        bankReconciled: true,
+        ...(dData.orderId ? { orderId: dData.orderId } : {}),
+        createdAt: nowIso,
+        createdBy: actor.email,
+      });
+      createdPaymentIds.push(payId);
+      createdApplication = true;
+
+      const newPaid = roundMoney(docPaid + applyAmt);
+      const updates: Record<string, unknown> = {
+        paidAmount: newPaid,
+        bankReconciled: true,
+        reconciledBankTxId: tx.id,
+        reconciledBankAccountId: input.bankAccountId,
+        reconciledAt: nowIso,
+        updatedAt: nowIso,
+      };
+      if (newPaid >= docTotal - 0.01 && docTotal > 0) {
+        updates.status = col === "remisiones" ? "pagada" : col === "facturas" ? "cobrada" : "pagado";
+      }
+      await docSnap.ref.update(updates);
+
+      if (col === "remisiones" && dData.orderId) {
+        const orderRef = companyRef.collection("pedidos").doc(String(dData.orderId));
+        const orderSnap = await orderRef.get();
+        if (orderSnap.exists) {
+          const oPaid = roundMoney(toNumber(orderSnap.data()?.paidAmount, 0) + applyAmt);
+          await orderRef.update({ paidAmount: oPaid, updatedAt: nowIso });
+        }
+      }
+
+      antBalance = roundMoney(antBalance - applyAmt);
+      antApplications.push({
+        erpDocumentId: docSnap.id,
+        erpDocumentNumber: docNum,
+        erpDocumentType: col === "facturas" ? "Invoice" : col === "pedidos" ? "Order" : "Remission",
+        amount: applyAmt,
+        appliedAt: txDate,
+      });
+      if (!touchedDocIds.includes(docSnap.id)) touchedDocIds.push(docSnap.id);
+      if (!touchedDocNums.includes(docNum)) touchedDocNums.push(docNum);
+    }
+
+    await antRef.update({
+      balance: antBalance,
+      status: antBalance <= 0.01 ? "applied" : antApplications.length > 0 ? "partially_applied" : "pending",
+      applications: antApplications,
+      bankTransactionId: tx.id,
+      bankAccountId: input.bankAccountId,
+      bankReconciled: true,
+      reconciledAt: nowIso,
+      updatedAt: nowIso,
+    });
+
+    if (antData.paymentEvidenceId) {
+      const evRef = companyRef.collection("payment_evidences").doc(String(antData.paymentEvidenceId));
+      const evSnap = await evRef.get();
+      if (evSnap.exists) {
+        await evRef.update({
+          bankTransactionId: tx.id,
+          bankAccountId: input.bankAccountId,
+          reconciledAt: nowIso,
+        });
+      }
+    }
+
+    await adjustDocNumericField(bankAccRef, "balance", txAbs);
+
+    const matchedIdsOut = touchedDocIds.length > 0 ? touchedDocIds : [resolvedAnticipoId];
+    await txRefs[0].update({
+      reconciled: true,
+      matchedAt: nowIso,
+      reconcileType: "link_anticipo",
+      matchedAnticipoId: resolvedAnticipoId,
+      matchedDocumentId: matchedIdsOut[0],
+      matchedDocumentIds: matchedIdsOut,
+      matchedDocumentNumbers: touchedDocNums.length > 0 ? touchedDocNums : [folioStr],
+      matchedDocumentType: "anticipo",
+      createdAnticipoApplication: createdApplication,
+      createdPaymentIds,
+      linkedPaymentIds,
+      reconcileNotes: createdApplication
+        ? `Anticipo ${folioStr} aplicado y conciliado con banco`
+        : `Anticipo ${folioStr} vinculado con banco sin duplicar cobro`,
+      reconciledBy: actor.email,
+      reconciledVia: "mcp",
+      ...(input.idempotencyKey ? { idempotencyKey: input.idempotencyKey } : {}),
+    });
+
+    clearIntelligenceCache(companyId);
+    return buildResult(
+      companyId,
+      {
+        mode: "link_anticipo",
+        bankAccountId: input.bankAccountId,
+        reconciledTransactionIds: uniqueTxIds,
+        createdPaymentIds,
+        linkedPaymentIds,
+        linkedAnticipoId: resolvedAnticipoId,
+        createdOutflowIds,
+        createdExpenseId,
+        createdJournalEntryIds,
+        matchedDocumentIds: matchedIdsOut,
+        deduplicated: false,
+      },
+      txs.length + matchedIdsOut.length + 2,
+      warnings
+    );
+  }
+
+  // Link pre-existing payments in ERP without duplicating revenue or paidAmount
+  const existingPayIds = Array.from(
+    new Set(
+      (input.existingPaymentIds || (input.documentCollection === "payments" ? input.documentIds : []) || [])
+        .map((s) => s.trim())
+        .filter(Boolean)
+    )
+  );
+  if (input.mode === "link_payment" || (input.mode === "match" && existingPayIds.length > 0)) {
+    if (isCharge) {
+      throw new Error("La vinculación de pagos preexistentes solo aplica a abonos bancarios (> 0).");
+    }
+    if (uniqueTxIds.length !== 1) {
+      throw new Error("La vinculación de pagos preexistentes solo acepta 1 movimiento bancario por operación.");
+    }
+    if (existingPayIds.length === 0) {
+      throw new Error("Debes especificar 'existingPaymentIds' para vincular pagos preexistentes.");
+    }
+
+    const tx = txs[0];
+    const txAbs = roundMoney(Math.abs(toNumber(tx.amount, 0)));
+    const linkedDocs: string[] = [];
+    const linkedDocNums: string[] = [];
+
+    for (const pId of existingPayIds) {
+      const pRef = companyRef.collection("payments").doc(pId);
+      const pSnap = await pRef.get();
+      if (!pSnap.exists) {
+        throw new Error(`No se encontró el pago '${pId}'.`);
+      }
+      const pData = pSnap.data() || {};
+      if (isCancelledStatus(pData.status)) {
+        throw new Error(`El pago '${pId}' está cancelado.`);
+      }
+      if (pData.bankTransactionId && String(pData.bankTransactionId) !== tx.id) {
+        throw new Error(`El pago '${pId}' ya está conciliado con el movimiento '${String(pData.bankTransactionId)}'.`);
+      }
+      await pRef.update({
+        bankTransactionId: tx.id,
+        bankAccountId: input.bankAccountId,
+        bankReconciled: true,
+        reconciledAt: nowIso,
+      });
+
+      const docRefId = pData.documentId ? String(pData.documentId) : "";
+      if (docRefId) {
+        const docCol = String(pData.documentType || "") === "factura" ? "facturas" : "remisiones";
+        const dRef = companyRef.collection(docCol).doc(docRefId);
+        if ((await dRef.get()).exists) {
+          await dRef.update({
+            bankReconciled: true,
+            reconciledBankTxId: tx.id,
+            reconciledBankAccountId: input.bankAccountId,
+            reconciledAt: nowIso,
+          });
+        }
+        if (!linkedDocs.includes(docRefId)) linkedDocs.push(docRefId);
+      }
+      if (pData.documentNumber && !linkedDocNums.includes(String(pData.documentNumber))) {
+        linkedDocNums.push(String(pData.documentNumber));
+      }
+      if (pData.anticipoId) {
+        const aRef = companyRef.collection("anticipos").doc(String(pData.anticipoId));
+        if ((await aRef.get()).exists) {
+          await aRef.update({ bankTransactionId: tx.id, bankReconciled: true, reconciledAt: nowIso });
+        }
+      }
+    }
+
+    await adjustDocNumericField(bankAccRef, "balance", txAbs);
+    const matchedIdsOut = linkedDocs.length > 0 ? linkedDocs : existingPayIds;
+    await txRefs[0].update({
+      reconciled: true,
+      matchedAt: nowIso,
+      reconcileType: "link_payment",
+      matchedDocumentId: matchedIdsOut[0],
+      matchedDocumentIds: matchedIdsOut,
+      matchedDocumentNumbers: linkedDocNums.length > 0 ? linkedDocNums : existingPayIds,
+      matchedDocumentType: "existing_payment",
+      linkedPaymentIds: existingPayIds,
+      reconcileNotes: `Cobro(s) preexistente(s) vinculados sin duplicar ingreso`,
+      reconciledBy: actor.email,
+      reconciledVia: "mcp",
+      ...(input.idempotencyKey ? { idempotencyKey: input.idempotencyKey } : {}),
+    });
+
+    clearIntelligenceCache(companyId);
+    return buildResult(
+      companyId,
+      {
+        mode: "link_payment",
+        bankAccountId: input.bankAccountId,
+        reconciledTransactionIds: uniqueTxIds,
+        createdPaymentIds,
+        linkedPaymentIds: existingPayIds,
+        createdOutflowIds,
+        createdExpenseId,
+        createdJournalEntryIds,
+        matchedDocumentIds: matchedIdsOut,
+        deduplicated: false,
+      },
+      txs.length + existingPayIds.length + 1,
       warnings
     );
   }
@@ -1894,7 +2630,17 @@ export async function reconcileBankTransaction(
     const hasCard =
       paymentsArr.some((p: any) => isCardPaymentMethod(p?.method)) ||
       isCardPaymentMethod(foundData.paymentMethod);
-    const isTpvSale = foundCol === "remisiones" && (st === "pagada" || paid >= total - 0.01) && hasCard;
+    const isEcommerceRem =
+      foundCol === "remisiones" &&
+      (/^ECOM-/i.test(String(foundData.remissionNumber || foundData.number || "")) ||
+        /shopify|ecommerce|web|tienda/i.test(String(foundData.channel || foundData.origin || "")));
+    const isTpvSale = foundCol === "remisiones" && ((st === "pagada" || paid >= total - 0.01) && (hasCard || isEcommerceRem));
+
+    if (!isTpvSale && !input.allowNewPaymentIfPreexisting && outstanding < 0.01 && total > 0) {
+      throw new Error(
+        `El documento '${String(foundData.remissionNumber || foundData.invoiceNumber || foundData.id)}' ya está pagado ($${paid.toFixed(2)} de $${total.toFixed(2)}). Verifica en find_reconciliation_candidates si corresponde a un anticipo o cobro preexistente y usa mode='link_anticipo' o 'link_payment' sin crear otro ingreso.`
+      );
+    }
 
     resolvedDocs.push({
       col: foundCol,
@@ -1906,6 +2652,17 @@ export async function reconcileBankTransaction(
     });
   }
 
+  // Also guard non-TPV single/multi document match against pre-existing unlinked anticipos/payments/evidences
+  if (!resolvedDocs.some((d) => d.isTpvSale) && !input.allowNewPaymentIfPreexisting) {
+    const targetClient = resolvedDocs[0]?.data?.clientId ? String(resolvedDocs[0].data.clientId) : null;
+    for (const tx of txs) {
+      const preMsg = await detectInflowPreexistenceMessage(db, companyId, input.bankAccountId, tx, targetClient);
+      if (preMsg) {
+        throw new Error(preMsg);
+      }
+    }
+  }
+
   const isTpvBatch = resolvedDocs.some((d) => d.isTpvSale) || resolvedDocs.length > 1;
   const matchedNums = resolvedDocs.map((d) => d.num);
   const matchedIds = resolvedDocs.map((d) => d.data.id);
@@ -1914,6 +2671,7 @@ export async function reconcileBankTransaction(
     const tx = txs[i];
     const txAbs = roundMoney(Math.abs(toNumber(tx.amount, 0)));
     const txDate = getTxIsoDate(tx) || getMexicoTodayISO();
+    const txCreatedPaymentIds: string[] = [];
 
     for (const docItem of resolvedDocs) {
       if (docItem.col === "remisiones" && docItem.isTpvSale) {
@@ -1941,6 +2699,7 @@ export async function reconcileBankTransaction(
           clientId: docItem.data.clientId || null,
           clientName: String(docItem.data.clientName || "Cliente"),
           bankAccountId: input.bankAccountId,
+          bankTransactionId: tx.id,
           createdAt: nowIso,
           createdBy: actor.email,
         };
@@ -1949,6 +2708,7 @@ export async function reconcileBankTransaction(
         }
         await companyRef.collection("payments").doc(paymentId).set(paymentPayload);
         createdPaymentIds.push(paymentId);
+        txCreatedPaymentIds.push(paymentId);
 
         const docRef = companyRef.collection(docItem.col).doc(docItem.data.id);
         const currentPaid = toNumber((await docRef.get()).data()?.paidAmount, 0);
@@ -1971,7 +2731,11 @@ export async function reconcileBankTransaction(
               paidAmount: orderPaid,
               updatedAt: nowIso,
             };
-            if (orderPaid >= orderTotal - 0.01 && orderTotal > 0) {
+            if (
+              String(oData.status || "").toLowerCase() !== "remisionado" &&
+              orderPaid >= orderTotal - 0.01 &&
+              orderTotal > 0
+            ) {
               orderUpdates.status = "pagado";
             }
             await orderRef.update(orderUpdates);
@@ -1990,6 +2754,7 @@ export async function reconcileBankTransaction(
       matchedDocumentIds: matchedIds,
       matchedDocumentNumbers: matchedNums,
       matchedDocumentType: resolvedDocs[0].col === "remisiones" ? "remision" : "factura",
+      ...(txCreatedPaymentIds.length > 0 ? { createdPaymentIds: txCreatedPaymentIds } : {}),
       reconcileNotes: isTpvBatch ? `Liquidación TPV (${matchedIds.length} documentos)` : null,
       reconciledBy: actor.email,
       reconciledVia: "mcp",
@@ -2070,76 +2835,231 @@ export async function unreconcileBankTransactionServer(
   const warnings: string[] = [];
 
   if (!isCharge) {
-    for (const mId of matchedIds) {
-      const remRef = companyRef.collection("remisiones").doc(mId);
-      const remSnap = await remRef.get();
-      if (remSnap.exists) {
-        const remData = remSnap.data() || {};
-        if (remData.bankReconciled || remData.isTpvSale) {
+    const matchedAnticipoId = tx.matchedAnticipoId ? String(tx.matchedAnticipoId) : null;
+    const storedCreatedPayIds: string[] = Array.isArray(tx.createdPaymentIds)
+      ? tx.createdPaymentIds.map(String)
+      : [];
+    const storedLinkedPayIds: string[] = Array.isArray(tx.linkedPaymentIds)
+      ? tx.linkedPaymentIds.map(String)
+      : [];
+
+    if (type === "link_payment" || (type !== "tpv_batch" && storedLinkedPayIds.length > 0 && type === "link_anticipo" && tx.createdAnticipoApplication !== true)) {
+      for (const pId of storedLinkedPayIds) {
+        const pRef = companyRef.collection("payments").doc(pId);
+        const pSnap = await pRef.get();
+        if (pSnap.exists) {
+          await pRef.update({ bankTransactionId: null, bankReconciled: false, reconciledAt: null });
+        }
+      }
+      if (matchedAnticipoId) {
+        const aRef = companyRef.collection("anticipos").doc(matchedAnticipoId);
+        const aSnap = await aRef.get();
+        if (aSnap.exists) {
+          await aRef.update({ bankTransactionId: null, bankReconciled: false, reconciledAt: null });
+          if (aSnap.data()?.paymentEvidenceId) {
+            const evRef = companyRef.collection("payment_evidences").doc(String(aSnap.data()?.paymentEvidenceId));
+            if ((await evRef.get()).exists) {
+              await evRef.update({ bankTransactionId: null, reconciledAt: null });
+            }
+          }
+        }
+        revertedDocumentIds.push(matchedAnticipoId);
+      }
+      for (const mId of matchedIds) {
+        const remRef = companyRef.collection("remisiones").doc(mId);
+        const remSnap = await remRef.get();
+        if (remSnap.exists && remSnap.data()?.bankReconciled) {
           await remRef.update({
             bankReconciled: false,
             reconciledBankTxId: null,
             reconciledBankAccountId: null,
             reconciledAt: null,
           });
-        } else {
-          const currentPaid = toNumber(remData.paidAmount, 0);
-          const newPaid = roundMoney(Math.max(0, currentPaid - absAmount));
-          await remRef.update({
-            paidAmount: newPaid,
-            status: "activa",
-          });
-          if (remData.orderId) {
-            const orderRef = companyRef.collection("pedidos").doc(String(remData.orderId));
-            const orderSnap = await orderRef.get();
-            if (orderSnap.exists) {
-              const orderPaid = toNumber(orderSnap.data()?.paidAmount, 0);
-              await orderRef.update({
-                paidAmount: roundMoney(Math.max(0, orderPaid - absAmount)),
-                status: "por_surtir",
+          if (!revertedDocumentIds.includes(mId)) revertedDocumentIds.push(mId);
+        }
+      }
+    } else if (type === "link_anticipo" && matchedAnticipoId) {
+      const aRef = companyRef.collection("anticipos").doc(matchedAnticipoId);
+      const aSnap = await aRef.get();
+      let revertAmt = 0;
+      if (tx.createdAnticipoApplication === true && storedCreatedPayIds.length > 0) {
+        for (const cpId of storedCreatedPayIds) {
+          const cpRef = companyRef.collection("payments").doc(cpId);
+          const cpSnap = await cpRef.get();
+          if (cpSnap.exists && !isCancelledStatus(cpSnap.data()?.status)) {
+            revertAmt += toNumber(cpSnap.data()?.amount, 0);
+            await cpRef.update({
+              status: "cancelado",
+              canceledAt: nowIso,
+              canceledBy: actor.email,
+              cancelReason: input.reason || "Desconciliación bancaria MCP",
+            });
+            cancelledPaymentIds.push(cpId);
+          }
+        }
+      }
+      if (aSnap.exists) {
+        const aData = aSnap.data() || {};
+        const aUpdates: Record<string, unknown> = {
+          bankTransactionId: null,
+          bankReconciled: false,
+          reconciledAt: null,
+          updatedAt: nowIso,
+        };
+        if (revertAmt > 0) {
+          const origAmt = toNumber(aData.amount, 0);
+          const newBal = roundMoney(Math.min(origAmt, toNumber(aData.balance, 0) + revertAmt));
+          const oldApps = Array.isArray(aData.applications) ? aData.applications : [];
+          const filteredApps = oldApps.filter((app: any) => !matchedIds.includes(String(app?.erpDocumentId || "")));
+          aUpdates.balance = newBal;
+          aUpdates.applications = filteredApps;
+          aUpdates.status = filteredApps.length === 0 || newBal >= origAmt - 0.01 ? "pending" : "partially_applied";
+        }
+        await aRef.update(aUpdates);
+        if (aData.paymentEvidenceId) {
+          const evRef = companyRef.collection("payment_evidences").doc(String(aData.paymentEvidenceId));
+          if ((await evRef.get()).exists) {
+            await evRef.update({ bankTransactionId: null, reconciledAt: null });
+          }
+        }
+        revertedDocumentIds.push(matchedAnticipoId);
+      }
+
+      if (revertAmt > 0) {
+        for (const mId of matchedIds) {
+          if (mId === matchedAnticipoId) continue;
+          const remRef = companyRef.collection("remisiones").doc(mId);
+          const remSnap = await remRef.get();
+          if (remSnap.exists) {
+            const remData = remSnap.data() || {};
+            const remTotal = roundMoney(toNumber(remData.totalAmount ?? remData.total, 0));
+            const newPaid = roundMoney(Math.max(0, toNumber(remData.paidAmount, 0) - revertAmt));
+            await remRef.update({
+              paidAmount: newPaid,
+              status: newPaid >= remTotal - 0.01 && remTotal > 0 ? "pagada" : "activa",
+              bankReconciled: false,
+              reconciledBankTxId: null,
+              reconciledBankAccountId: null,
+              reconciledAt: null,
+            });
+            revertedDocumentIds.push(mId);
+          }
+        }
+      }
+    } else {
+      // Standard match / direct / tpv_batch inflow unmatch
+      let cancelledSum = 0;
+      if (type !== "tpv_batch" && type !== "transfer") {
+        if (storedCreatedPayIds.length > 0) {
+          for (const cpId of storedCreatedPayIds) {
+            const cpRef = companyRef.collection("payments").doc(cpId);
+            const cpSnap = await cpRef.get();
+            if (cpSnap.exists && !isCancelledStatus(cpSnap.data()?.status)) {
+              cancelledSum += toNumber(cpSnap.data()?.amount, 0);
+              await cpRef.update({
+                status: "cancelado",
+                canceledAt: nowIso,
+                canceledBy: actor.email,
+                cancelReason: input.reason || "Desconciliación bancaria MCP",
               });
+              cancelledPaymentIds.push(cpId);
+            }
+          }
+        } else {
+          const paymentsSnap = await companyRef
+            .collection("payments")
+            .where("bankAccountId", "==", input.bankAccountId)
+            .get();
+          const txIso = getTxIsoDate(tx);
+          for (const pDoc of paymentsSnap.docs) {
+            const pData = pDoc.data();
+            if (isCancelledStatus(pData.status)) continue;
+            // Never cancel pre-existing anticipo application payments during a non-anticipo unmatch
+            if (pData.anticipoId || String(pData.originalMethod || "") === "Anticipo") continue;
+            const pDocId = pData.documentId ? String(pData.documentId) : null;
+            const matchesDoc = pDocId
+              ? matchedIds.includes(pDocId)
+              : type === "direct" && pData.documentType === "ingreso_directo";
+            const matchesAmount = Math.abs(toNumber(pData.amount, 0) - absAmount) < 0.05;
+            const matchesDate = !txIso || normalizeDate(pData.date, "") === txIso;
+            if (matchesDoc && matchesAmount && matchesDate) {
+              cancelledSum += toNumber(pData.amount, 0);
+              await pDoc.ref.update({
+                status: "cancelado",
+                canceledAt: nowIso,
+                canceledBy: actor.email,
+                cancelReason: input.reason || "Desconciliación bancaria MCP",
+              });
+              cancelledPaymentIds.push(pDoc.id);
             }
           }
         }
-        revertedDocumentIds.push(mId);
       }
-    }
 
-    if (docId && type !== "tpv_batch") {
-      const fRef = companyRef.collection("facturas").doc(docId);
-      const fSnap = await fRef.get();
-      if (fSnap.exists) {
-        const currentPaid = toNumber(fSnap.data()?.paidAmount, 0);
-        await fRef.update({
-          paidAmount: roundMoney(Math.max(0, currentPaid - absAmount)),
-          status: "por_cobrar",
-        });
-        revertedDocumentIds.push(docId);
+      const subtractAmt = cancelledSum > 0 ? roundMoney(cancelledSum) : absAmount;
+
+      for (const mId of matchedIds) {
+        const remRef = companyRef.collection("remisiones").doc(mId);
+        const remSnap = await remRef.get();
+        if (remSnap.exists) {
+          const remData = remSnap.data() || {};
+          if (remData.bankReconciled || remData.isTpvSale || type === "tpv_batch") {
+            await remRef.update({
+              bankReconciled: false,
+              reconciledBankTxId: null,
+              reconciledBankAccountId: null,
+              reconciledAt: null,
+            });
+          } else {
+            const remTotal = roundMoney(toNumber(remData.totalAmount ?? remData.total, 0));
+            const currentPaid = toNumber(remData.paidAmount, 0);
+            const newPaid = roundMoney(Math.max(0, currentPaid - subtractAmt));
+            await remRef.update({
+              paidAmount: newPaid,
+              status: newPaid >= remTotal - 0.01 && remTotal > 0 ? "pagada" : "activa",
+            });
+            if (remData.orderId) {
+              const orderRef = companyRef.collection("pedidos").doc(String(remData.orderId));
+              const orderSnap = await orderRef.get();
+              if (orderSnap.exists) {
+                const oData = orderSnap.data() || {};
+                const orderPaid = roundMoney(Math.max(0, toNumber(oData.paidAmount, 0) - subtractAmt));
+                const orderTotal = toNumber(oData.totalAmount, 0);
+                // Preserve 'remisionado' if any active/paid remision still links to this order
+                const siblingRems = await companyRef
+                  .collection("remisiones")
+                  .where("orderId", "==", String(remData.orderId))
+                  .get();
+                const hasActiveRem = siblingRems.docs.some((s) => !isCancelledStatus(s.data()?.status));
+                const nextOrderStatus = hasActiveRem
+                  ? "remisionado"
+                  : orderPaid >= orderTotal - 0.01 && orderTotal > 0
+                  ? "pagado"
+                  : "por_surtir";
+                await orderRef.update({
+                  paidAmount: orderPaid,
+                  status: nextOrderStatus,
+                  updatedAt: nowIso,
+                });
+              }
+            }
+          }
+          revertedDocumentIds.push(mId);
+        }
       }
-    }
 
-    // Cancel active payments created by this bank reconciliation so Estado de Cuenta doesn't drift
-    if (type !== "tpv_batch" && type !== "transfer") {
-      const paymentsSnap = await companyRef
-        .collection("payments")
-        .where("bankAccountId", "==", input.bankAccountId)
-        .get();
-      const txIso = getTxIsoDate(tx);
-      for (const pDoc of paymentsSnap.docs) {
-        const pData = pDoc.data();
-        if (isCancelledStatus(pData.status)) continue;
-        const pDocId = pData.documentId ? String(pData.documentId) : null;
-        const matchesDoc = pDocId ? matchedIds.includes(pDocId) : type === "direct" && pData.documentType === "ingreso_directo";
-        const matchesAmount = Math.abs(toNumber(pData.amount, 0) - absAmount) < 0.05;
-        const matchesDate = !txIso || normalizeDate(pData.date, "") === txIso;
-        if (matchesDoc && matchesAmount && matchesDate) {
-          await pDoc.ref.update({
-            status: "cancelado",
-            canceledAt: nowIso,
-            canceledBy: actor.email,
-            cancelReason: input.reason || "Desconciliación bancaria MCP",
+      if (docId && type !== "tpv_batch") {
+        const fRef = companyRef.collection("facturas").doc(docId);
+        const fSnap = await fRef.get();
+        if (fSnap.exists) {
+          const fData = fSnap.data() || {};
+          const fTotal = roundMoney(toNumber(fData.totalAmount ?? fData.total, 0));
+          const newPaid = roundMoney(Math.max(0, toNumber(fData.paidAmount, 0) - subtractAmt));
+          await fRef.update({
+            paidAmount: newPaid,
+            status: newPaid >= fTotal - 0.01 && fTotal > 0 ? "cobrada" : "por_cobrar",
           });
-          cancelledPaymentIds.push(pDoc.id);
+          revertedDocumentIds.push(docId);
         }
       }
     }
@@ -2287,10 +3207,14 @@ export async function unreconcileBankTransactionServer(
     reconciledAt: null,
     reconcileType: null,
     reconciledType: null,
+    matchedAnticipoId: null,
     matchedDocumentId: null,
     matchedDocumentIds: null,
     matchedDocumentNumbers: null,
     matchedDocumentType: null,
+    createdAnticipoApplication: null,
+    createdPaymentIds: null,
+    linkedPaymentIds: null,
     reconcileNotes: null,
     reconciledDocId: null,
     matchedAccountId: null,

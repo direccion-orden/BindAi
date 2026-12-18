@@ -6,9 +6,18 @@ import { db } from "@/lib/firebase/client";
 import { getNextSequence } from "@/lib/firebase/counters";
 import { useAuth } from "@/context/AuthContext";
 import { Button } from "@/components/ui/button";
-import { Loader2, Landmark, CheckCircle, X, DollarSign, BookOpen, AlertCircle } from "lucide-react";
+import { Loader2, Landmark, CheckCircle, X, DollarSign, BookOpen, AlertCircle, AlertTriangle, Link2, Sparkles } from "lucide-react";
 import { BankTransaction } from "@/types/bank";
 import { parseCfdiItems } from "@/lib/cfdi/parseInvoiceItems";
+import {
+  InflowPreexistences,
+  findPreexistenceConflict,
+} from "@/lib/services/reconcilePreexistenceCore";
+import {
+  executeLinkAnticipoClient,
+  executeLinkExistingPaymentClient,
+  fetchInflowPreexistencesClient,
+} from "@/lib/services/clientReconcilePreexistence";
 
 interface QuickReconcileModalProps {
   transaction: BankTransaction;
@@ -20,15 +29,24 @@ interface QuickReconcileModalProps {
 export function QuickReconcileModal({ transaction, accountId, onClose, onSuccess }: QuickReconcileModalProps) {
   const { companyId, user } = useAuth();
   const [loading, setLoading] = useState(false);
-  const [reconcileMode, setReconcileMode] = useState<"match" | "direct">("match");
+  const [reconcileMode, setReconcileMode] = useState<"match" | "link_anticipo" | "link_payment" | "direct">("match");
 
   // Options loaded from DB
   const [unpaidDocs, setUnpaidDocs] = useState<any[]>([]);
   const [accountingAccounts, setAccountingAccounts] = useState<any[]>([]);
   const [accountingAccountsAll, setAccountingAccountsAll] = useState<any[]>([]);
+  const [preexistences, setPreexistences] = useState<InflowPreexistences>({
+    anticipos: [],
+    payments: [],
+    evidences: [],
+  });
 
   // Selections
   const [selectedDocId, setSelectedDocId] = useState("");
+  const [selectedAnticipoId, setSelectedAnticipoId] = useState("");
+  const [applyAnticipoTargetDocId, setApplyAnticipoTargetDocId] = useState("");
+  const [selectedExistingPaymentId, setSelectedExistingPaymentId] = useState("");
+  const [overridePreexistence, setOverridePreexistence] = useState(false);
   const [selectedExpenseOrIncomeAccountId, setSelectedExpenseOrIncomeAccountId] = useState("");
   const [vatRate, setVatRate] = useState<number>(0.16);
 
@@ -120,6 +138,22 @@ export function QuickReconcileModal({ transaction, accountId, onClose, onSuccess
           }
 
           setUnpaidDocs([...unpaidFacturas, ...unpaidRemisiones]);
+
+          const pre = await fetchInflowPreexistencesClient({
+            companyId,
+            bankAccountId: accountId,
+            txAbsAmount: absAmount,
+            txDate: transaction.date,
+            txConcept: transaction.concept,
+            txReference: transaction.reference,
+          });
+          setPreexistences(pre);
+          if (pre.anticipos.length > 0) {
+            setSelectedAnticipoId(pre.anticipos[0].id);
+          }
+          if (pre.payments.length > 0) {
+            setSelectedExistingPaymentId(pre.payments[0].id);
+          }
         }
       } catch (err) {
         console.error("Error loading options for conciliation:", err);
@@ -127,7 +161,7 @@ export function QuickReconcileModal({ transaction, accountId, onClose, onSuccess
     };
 
     loadOptions();
-  }, [companyId, isCharge]);
+  }, [companyId, isCharge, accountId, absAmount, transaction.date, transaction.concept, transaction.reference]);
 
   const handleReconcile = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -135,7 +169,98 @@ export function QuickReconcileModal({ transaction, accountId, onClose, onSuccess
 
     setLoading(true);
     try {
+      if (reconcileMode === "link_anticipo") {
+        if (isCharge) {
+          alert("La vinculación de anticipos solo aplica a depósitos / abonos.");
+          setLoading(false);
+          return;
+        }
+        const anticipo = preexistences.anticipos.find(a => a.id === selectedAnticipoId);
+        if (!anticipo) {
+          alert("Selecciona un anticipo preexistente válido.");
+          setLoading(false);
+          return;
+        }
+        const targetDoc = applyAnticipoTargetDocId
+          ? unpaidDocs.find(d => d.id === applyAnticipoTargetDocId) || null
+          : null;
+        await executeLinkAnticipoClient({
+          companyId,
+          accountId,
+          transaction,
+          anticipo,
+          targetDoc,
+          userEmail: user?.email || "Usuario ERP",
+        });
+        alert("Anticipo vinculado con el movimiento bancario sin duplicar el cobro.");
+        onSuccess();
+        onClose();
+        return;
+      }
+
+      if (reconcileMode === "link_payment") {
+        if (isCharge) {
+          alert("La vinculación de cobros solo aplica a depósitos / abonos.");
+          setLoading(false);
+          return;
+        }
+        const existingPay = preexistences.payments.find(p => p.id === selectedExistingPaymentId);
+        if (!existingPay) {
+          alert("Selecciona un cobro preexistente válido.");
+          setLoading(false);
+          return;
+        }
+        await executeLinkExistingPaymentClient({
+          companyId,
+          accountId,
+          transaction,
+          payment: existingPay,
+          userEmail: user?.email || "Usuario ERP",
+        });
+        alert("Cobro preexistente vinculado con el movimiento bancario sin duplicar el ingreso.");
+        onSuccess();
+        onClose();
+        return;
+      }
+
       const selectedDoc = reconcileMode === "match" ? unpaidDocs.find(d => d.id === selectedDocId) : null;
+
+      if (!isCharge && (reconcileMode === "match" || reconcileMode === "direct")) {
+        const conflict = findPreexistenceConflict({
+          preexistences,
+          txAbsAmount: absAmount,
+          txIsoDate: transaction.date,
+          bankAccountId: accountId,
+          selectedDocs: selectedDoc ? [selectedDoc] : [],
+          mode: reconcileMode,
+        });
+        if (conflict) {
+          if (conflict.kind === "already_settled") {
+            alert(conflict.message);
+            setLoading(false);
+            return;
+          }
+          if (conflict.kind === "evidence") {
+            alert(conflict.message);
+            setLoading(false);
+            return;
+          }
+          if (!overridePreexistence) {
+            alert(
+              `${conflict.message}\n\nSi realmente corresponde a otra operación distinta, activa la casilla de confirmación debajo del aviso antes de continuar.`
+            );
+            if (conflict.kind === "anticipo" && conflict.targetId) {
+              setSelectedAnticipoId(conflict.targetId);
+              setReconcileMode("link_anticipo");
+            } else if (conflict.kind === "payment" && conflict.targetId) {
+              setSelectedExistingPaymentId(conflict.targetId);
+              setReconcileMode("link_payment");
+            }
+            setLoading(false);
+            return;
+          }
+        }
+      }
 
       if (reconcileMode === "match") {
         if (!selectedDocId) {
@@ -360,7 +485,7 @@ export function QuickReconcileModal({ transaction, accountId, onClose, onSuccess
                     paidAmount: increment(absAmount),
                     updatedAt: new Date().toISOString()
                   };
-                  if (orderPaid >= (orderData.totalAmount || 0) - 0.01) {
+                  if (orderPaid >= (orderData.totalAmount || 0) - 0.01 && orderData.status !== "remisionado") {
                     orderUpdates.status = "pagado";
                   }
                   await updateDoc(orderRef, orderUpdates);
@@ -556,12 +681,24 @@ export function QuickReconcileModal({ transaction, accountId, onClose, onSuccess
     }
   };
 
+  const selectedAnticipoObj = preexistences.anticipos.find(a => a.id === selectedAnticipoId) || null;
+  const activeConflict = !isCharge && (reconcileMode === "match" || reconcileMode === "direct")
+    ? findPreexistenceConflict({
+        preexistences,
+        txAbsAmount: absAmount,
+        txIsoDate: transaction.date,
+        bankAccountId: accountId,
+        selectedDocs: reconcileMode === "match" && selectedDocId ? [unpaidDocs.find(d => d.id === selectedDocId)].filter(Boolean) : [],
+        mode: reconcileMode,
+      })
+    : null;
+
   return (
     <div className="fixed inset-0 bg-background/80 backdrop-blur-sm z-50 flex items-center justify-center p-4">
-      <div className="bg-card border rounded-2xl shadow-lg w-full max-w-md overflow-hidden animate-in zoom-in-95 duration-200">
+      <div className="bg-card border rounded-2xl shadow-lg w-full max-w-lg max-h-[90vh] flex flex-col overflow-hidden animate-in zoom-in-95 duration-200">
         
         {/* Header */}
-        <div className="flex justify-between items-center p-4 border-b bg-muted/20">
+        <div className="flex justify-between items-center p-4 border-b bg-muted/20 shrink-0">
           <h2 className="text-lg font-bold flex items-center gap-2">
             <Landmark className="w-5 h-5 text-indigo-600" />
             Conciliación Rápida de Movimiento
@@ -572,7 +709,7 @@ export function QuickReconcileModal({ transaction, accountId, onClose, onSuccess
         </div>
 
         {/* Transaction Summary Info Card */}
-        <div className="p-4 bg-slate-50 border-b space-y-2 text-sm">
+        <div className="p-4 bg-slate-50 border-b space-y-2 text-sm shrink-0">
           <div className="flex justify-between items-center">
             <span className="text-xs text-slate-500 font-semibold uppercase">Concepto del Banco</span>
             <span className="text-xs text-slate-500 font-mono">{transaction.date}</span>
@@ -587,23 +724,98 @@ export function QuickReconcileModal({ transaction, accountId, onClose, onSuccess
         </div>
 
         {/* Mode Selector Tabs */}
-        <div className="flex border-b bg-slate-100/30 p-1 gap-1 shrink-0">
+        <div className="flex flex-wrap border-b bg-slate-100/30 p-1 gap-1 shrink-0">
           <button
-            onClick={() => setReconcileMode("match")}
-            className={`flex-1 py-2 text-xs font-bold rounded-lg transition-all ${reconcileMode === 'match' ? 'bg-white shadow text-indigo-600 font-extrabold' : 'text-slate-500 hover:text-slate-800'}`}
+            type="button"
+            onClick={() => { setReconcileMode("match"); setOverridePreexistence(false); }}
+            className={`flex-1 min-w-[110px] py-2 px-2 text-xs font-bold rounded-lg transition-all ${reconcileMode === 'match' ? 'bg-white shadow text-indigo-600 font-extrabold' : 'text-slate-500 hover:text-slate-800'}`}
           >
-            Asociar a Factura / Docto.
+            Asociar Docto.
           </button>
+          {!isCharge && (
+            <>
+              <button
+                type="button"
+                onClick={() => { setReconcileMode("link_anticipo"); setOverridePreexistence(false); }}
+                className={`flex-1 min-w-[110px] py-2 px-2 text-xs font-bold rounded-lg transition-all flex items-center justify-center gap-1 ${reconcileMode === 'link_anticipo' ? 'bg-white shadow text-emerald-700 font-extrabold' : 'text-slate-500 hover:text-slate-800'}`}
+              >
+                Anticipos ({preexistences.anticipos.length})
+              </button>
+              <button
+                type="button"
+                onClick={() => { setReconcileMode("link_payment"); setOverridePreexistence(false); }}
+                className={`flex-1 min-w-[110px] py-2 px-2 text-xs font-bold rounded-lg transition-all flex items-center justify-center gap-1 ${reconcileMode === 'link_payment' ? 'bg-white shadow text-blue-700 font-extrabold' : 'text-slate-500 hover:text-slate-800'}`}
+              >
+                Cobros ({preexistences.payments.length})
+              </button>
+            </>
+          )}
           <button
-            onClick={() => setReconcileMode("direct")}
-            className={`flex-1 py-2 text-xs font-bold rounded-lg transition-all ${reconcileMode === 'direct' ? 'bg-white shadow text-indigo-600 font-extrabold' : 'text-slate-500 hover:text-slate-800'}`}
+            type="button"
+            onClick={() => { setReconcileMode("direct"); setOverridePreexistence(false); }}
+            className={`flex-1 min-w-[110px] py-2 px-2 text-xs font-bold rounded-lg transition-all ${reconcileMode === 'direct' ? 'bg-white shadow text-indigo-600 font-extrabold' : 'text-slate-500 hover:text-slate-800'}`}
           >
-            Registrar como Directo
+            Directo
           </button>
         </div>
 
         {/* Form Body */}
-        <form onSubmit={handleReconcile} className="p-6 space-y-4">
+        <form onSubmit={handleReconcile} className="p-6 space-y-4 overflow-y-auto flex-1">
+          {!isCharge && preexistences.evidences.length > 0 && (
+            <div className="bg-amber-50 border border-amber-200 rounded-xl p-3 text-xs text-amber-900 space-y-1">
+              <div className="flex items-center gap-1.5 font-extrabold">
+                <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0" />
+                Evidencia(s) de pago detectadas ({preexistences.evidences.length})
+              </div>
+              {preexistences.evidences.slice(0, 2).map(ev => (
+                <p key={ev.id} className="text-[11px] leading-snug text-amber-800">
+                  • {ev.clientName} — ${ev.amount.toLocaleString('es-MX', { minimumFractionDigits: 2 })} ({ev.status === "available" ? "Disponible: convertir primero a Anticipo antes de aplicar como pago" : `Vinculada a ${ev.linkedTo?.anticipoFolio || "anticipo"}`}).
+                </p>
+              ))}
+            </div>
+          )}
+
+          {activeConflict && (
+            <div className={`border rounded-xl p-3 text-xs space-y-2 ${activeConflict.kind === "already_settled" || activeConflict.kind === "evidence" ? "bg-red-50 border-red-200 text-red-900" : "bg-indigo-50 border-indigo-200 text-indigo-900"}`}>
+              <p className="font-extrabold flex items-center gap-1.5">
+                <Sparkles className="w-4 h-4 shrink-0" />
+                {activeConflict.title}
+              </p>
+              <p className="text-[11px] whitespace-pre-line">{activeConflict.message}</p>
+              {(activeConflict.kind === "anticipo" || activeConflict.kind === "payment") && (
+                <div className="flex flex-col gap-2 pt-1">
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="outline"
+                    className="h-7 text-[11px] bg-white"
+                    onClick={() => {
+                      if (activeConflict.kind === "anticipo" && activeConflict.targetId) {
+                        setSelectedAnticipoId(activeConflict.targetId);
+                        setReconcileMode("link_anticipo");
+                      } else if (activeConflict.kind === "payment" && activeConflict.targetId) {
+                        setSelectedExistingPaymentId(activeConflict.targetId);
+                        setReconcileMode("link_payment");
+                      }
+                    }}
+                  >
+                    <Link2 className="w-3.5 h-3.5 mr-1" />
+                    Ir a vincular sin duplicar cobro
+                  </Button>
+                  <label className="flex items-center gap-2 text-[11px] cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={overridePreexistence}
+                      onChange={(e) => setOverridePreexistence(e.target.checked)}
+                      className="rounded border-slate-300"
+                    />
+                    Confirmar manualmente que es una operación distinta y omitir alerta
+                  </label>
+                </div>
+              )}
+            </div>
+          )}
+
           {reconcileMode === "match" ? (
             <div className="space-y-3">
               <label className="text-xs font-bold text-slate-600 flex items-center gap-1">
@@ -637,6 +849,96 @@ export function QuickReconcileModal({ transaction, accountId, onClose, onSuccess
                     );
                   })}
                 </select>
+              )}
+            </div>
+          ) : reconcileMode === "link_anticipo" ? (
+            <div className="space-y-3">
+              <label className="text-xs font-bold text-slate-600 flex items-center gap-1.5">
+                <Link2 className="w-3.5 h-3.5 text-emerald-600" />
+                Anticipo Preexistente sin Conciliar *
+              </label>
+              {preexistences.anticipos.length === 0 ? (
+                <p className="text-xs text-slate-500 text-center py-6 border border-dashed rounded-lg bg-slate-50">
+                  No se detectaron anticipos pendientes de conciliar coincidentes con este depósito.
+                </p>
+              ) : (
+                <>
+                  <select
+                    value={selectedAnticipoId}
+                    onChange={(e) => setSelectedAnticipoId(e.target.value)}
+                    className="flex h-10 w-full rounded-md border border-input bg-background px-3 py-2 text-xs shadow-sm focus-visible:outline-none"
+                    required
+                  >
+                    <option value="" disabled>Selecciona el anticipo...</option>
+                    {preexistences.anticipos.map(a => (
+                      <option key={a.id} value={a.id}>
+                        {a.folioStr} • {a.clientName} — Total: ${a.amount.toLocaleString('es-MX', { minimumFractionDigits: 2 })} (Saldo: ${a.balance.toLocaleString('es-MX', { minimumFractionDigits: 2 })} | {a.status})
+                      </option>
+                    ))}
+                  </select>
+                  {selectedAnticipoObj && selectedAnticipoObj.balance > 0.01 && unpaidDocs.length > 0 && (
+                    <div className="space-y-1">
+                      <label className="text-[11px] font-bold text-slate-600">
+                        Aplicar saldo del anticipo a documento pendiente (opcional)
+                      </label>
+                      <select
+                        value={applyAnticipoTargetDocId}
+                        onChange={(e) => setApplyAnticipoTargetDocId(e.target.value)}
+                        className="flex h-9 w-full rounded-md border border-input bg-background px-3 py-1.5 text-xs shadow-sm"
+                      >
+                        <option value="">Solo vincular anticipo con el banco (sin aplicar aún)</option>
+                        {unpaidDocs
+                          .filter(d => !selectedAnticipoObj.clientId || !d.clientId || d.clientId === selectedAnticipoObj.clientId)
+                          .map(d => {
+                            const num = d.remissionNumber || d.invoiceNumber || d.folio || d.id;
+                            const tot = d.totalAmount || d.total || 0;
+                            const out = Math.max(0, tot - (d.paidAmount || 0));
+                            return (
+                              <option key={d.id} value={d.id}>
+                                {d.clientName} - #{num} (Pendiente: ${out.toLocaleString('es-MX', { minimumFractionDigits: 2 })})
+                              </option>
+                            );
+                          })}
+                      </select>
+                    </div>
+                  )}
+                  <p className="text-[11px] text-emerald-800 bg-emerald-50 border border-emerald-200 rounded-lg p-2.5">
+                    {selectedAnticipoObj && selectedAnticipoObj.balance <= 0.01
+                      ? "Este anticipo ya fue aplicado ($0.00 disponible). Se enlazará al banco junto con sus pagos y remisiones cubiertas sin crear un ingreso duplicado."
+                      : "Vinculará el depósito con el anticipo preexistente (y lo aplicará al documento si elegiste uno) sin duplicar el cobro."}
+                  </p>
+                </>
+              )}
+            </div>
+          ) : reconcileMode === "link_payment" ? (
+            <div className="space-y-3">
+              <label className="text-xs font-bold text-slate-600 flex items-center gap-1.5">
+                <Link2 className="w-3.5 h-3.5 text-blue-600" />
+                Cobro Preexistente en ERP sin Conciliar *
+              </label>
+              {preexistences.payments.length === 0 ? (
+                <p className="text-xs text-slate-500 text-center py-6 border border-dashed rounded-lg bg-slate-50">
+                  No se detectaron cobros preexistentes pendientes de vincular con el banco.
+                </p>
+              ) : (
+                <>
+                  <select
+                    value={selectedExistingPaymentId}
+                    onChange={(e) => setSelectedExistingPaymentId(e.target.value)}
+                    className="flex h-10 w-full rounded-md border border-input bg-background px-3 py-2 text-xs shadow-sm focus-visible:outline-none"
+                    required
+                  >
+                    <option value="" disabled>Selecciona el cobro registrado...</option>
+                    {preexistences.payments.map(p => (
+                      <option key={p.id} value={p.id}>
+                        {p.clientName} • #{p.documentNumber} — ${p.amount.toLocaleString('es-MX', { minimumFractionDigits: 2 })} ({p.date || "S/F"})
+                      </option>
+                    ))}
+                  </select>
+                  <p className="text-[11px] text-blue-800 bg-blue-50 border border-blue-200 rounded-lg p-2.5">
+                    Enlazará este movimiento bancario con el cobro ya registrado en el ERP y marcará su documento como conciliado sin duplicar el pago.
+                  </p>
+                </>
               )}
             </div>
           ) : (
@@ -685,7 +987,16 @@ export function QuickReconcileModal({ transaction, accountId, onClose, onSuccess
             <Button type="button" variant="outline" className="flex-1" onClick={onClose} disabled={loading}>
               Cerrar
             </Button>
-            <Button type="submit" className="flex-1 bg-indigo-600 hover:bg-indigo-700 text-white font-bold" disabled={loading || (reconcileMode === "match" && unpaidDocs.length === 0)}>
+            <Button
+              type="submit"
+              className="flex-1 bg-indigo-600 hover:bg-indigo-700 text-white font-bold"
+              disabled={
+                loading ||
+                (reconcileMode === "match" && unpaidDocs.length === 0) ||
+                (reconcileMode === "link_anticipo" && !selectedAnticipoId) ||
+                (reconcileMode === "link_payment" && !selectedExistingPaymentId)
+              }
+            >
               {loading ? (
                 <Loader2 className="w-4 h-4 animate-spin mr-2" />
               ) : (

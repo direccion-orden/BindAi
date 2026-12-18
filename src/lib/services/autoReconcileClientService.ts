@@ -1184,11 +1184,39 @@ export async function runClientAiReconciliation(
           orderId: string | null;
         }> = [];
 
+        const preExistingAnticipos: Array<any> = [];
+        const preExistingPayments: Array<any> = [];
+        const preExistingAvailableEvidences: Array<any> = [];
+
         try {
-          const [facSnap, remSnap] = await Promise.all([
+          const [facSnap, remSnap, antSnap, paySnap, evSnap] = await Promise.all([
             getDocs(collection(db, "companies", companyId, "facturas")),
             getDocs(collection(db, "companies", companyId, "remisiones")),
+            getDocs(collection(db, "companies", companyId, "anticipos")),
+            getDocs(collection(db, "companies", companyId, "payments")),
+            getDocs(collection(db, "companies", companyId, "payment_evidences")),
           ]);
+
+          antSnap.forEach(d => {
+            const a = d.data() as any;
+            const st = String(a.status || "").trim().toLowerCase();
+            if (st === "cancelado" || st === "cancelada" || st === "cancelled" || a.bankTransactionId) return;
+            preExistingAnticipos.push({ id: d.id, ...a });
+          });
+
+          paySnap.forEach(d => {
+            const p = d.data() as any;
+            const st = String(p.status || "").trim().toLowerCase();
+            if (st === "cancelado" || st === "cancelada" || st === "cancelled" || p.bankTransactionId) return;
+            if (String(p.documentType || "") === "ingreso_directo") return;
+            preExistingPayments.push({ id: d.id, ...p });
+          });
+
+          evSnap.forEach(d => {
+            const ev = d.data() as any;
+            if (String(ev.status || "").trim().toLowerCase() !== "available" || ev.bankTransactionId) return;
+            preExistingAvailableEvidences.push({ id: d.id, ...ev });
+          });
 
           facSnap.forEach(d => {
             const f = d.data() as any;
@@ -1273,6 +1301,123 @@ export async function runClientAiReconciliation(
           let matchNote = "";
 
           const availableSales = unpaidSalesCandidates.filter(c => !usedSalesDocIds.has(c.id));
+          const inTimeMs = inIso ? Date.parse(`${inIso}T00:00:00Z`) : NaN;
+          const within15Days = (rawD: unknown) => {
+            const iso = normalizeDateToISO(String(rawD || ""));
+            if (!iso || !/^\d{4}-\d{2}-\d{2}$/.test(iso) || Number.isNaN(inTimeMs)) return true;
+            return Math.abs(inTimeMs - Date.parse(`${iso}T00:00:00Z`)) / 86_400_000 <= 15;
+          };
+
+          // 4.7a Preexistence check: unlinked applied anticipo, unlinked payment, or available payment evidence
+          const matchingAnt = preExistingAnticipos.find(a =>
+            Math.abs(Number(a.amount || 0) - inAbs) <= 0.05 &&
+            within15Days(a.receivedAt || a.date || a.createdAt) &&
+            (String(a.bankAccountId || "") === bankAccountId ||
+              scoreDocumentCandidate({
+                txAbsAmount: inAbs,
+                txIsoDate: inIso,
+                txConcept: String(inTx.concept || ""),
+                txReference: String(inTx.reference || ""),
+                bankAccountName: bankName,
+                candAmount: Number(a.amount || 0),
+                candIsoDate: normalizeDateToISO(String(a.receivedAt || a.createdAt || "")),
+                candPartyName: String(a.clientName || "Cliente"),
+                candDocNum: `ANT-${String(a.folio || "").padStart(4, "0")}`,
+              }).isStrongMatch)
+          );
+
+          if (matchingAnt) {
+            const antBal = Math.round((Number(matchingAnt.balance ?? 0)) * 100) / 100;
+            const folioStr = matchingAnt.folio !== undefined ? `ANT-${String(matchingAnt.folio).padStart(4, "0")}` : matchingAnt.id;
+            if (antBal <= 0.01 && String(matchingAnt.status || "").toLowerCase() === "applied") {
+              // Anticipo ya aplicado en ERP: solo vincular banco + anticipo/pagos sin duplicar cobro
+              const nowIso = new Date().toISOString();
+              await updateDoc(doc(db, "companies", companyId, "anticipos", matchingAnt.id), {
+                bankTransactionId: inTx.id,
+                bankAccountId,
+                bankReconciled: true,
+                reconciledAt: nowIso,
+                updatedAt: nowIso,
+              });
+              for (const pm of preExistingPayments.filter(p => p.anticipoId === matchingAnt.id)) {
+                await updateDoc(doc(db, "companies", companyId, "payments", pm.id), {
+                  bankTransactionId: inTx.id,
+                  bankAccountId,
+                  bankReconciled: true,
+                  reconciledAt: nowIso,
+                });
+              }
+              await updateDoc(doc(db, "companies", companyId, "bankAccounts", bankAccountId), {
+                balance: increment(inAbs),
+              });
+              await updateDoc(doc(db, "companies", companyId, "bankAccounts", bankAccountId, "transactions", inTx.id), {
+                reconciled: true,
+                matchedAt: nowIso,
+                reconcileType: "link_anticipo",
+                matchedAnticipoId: matchingAnt.id,
+                matchedDocumentId: matchingAnt.id,
+                matchedDocumentIds: [matchingAnt.id],
+                matchedDocumentNumbers: [folioStr],
+                matchedDocumentType: "anticipo",
+                reconciledBy: "AI_AGENT (Anticipo Preexistente)",
+                aiMatchReason: `Vinculado con anticipo ya aplicado ${folioStr} sin duplicar ingreso.`,
+              });
+              const idxAnt = preExistingAnticipos.findIndex(x => x.id === matchingAnt.id);
+              if (idxAnt >= 0) preExistingAnticipos.splice(idxAnt, 1);
+              reconciledTransferTxIds.add(inTx.id);
+              processedCount++;
+              details.push({ txId: inTx.id, action: "LINK_ANTICIPO", documentNumber: folioStr, reasoning: `Anticipo preexistente ${folioStr} enlazado sin duplicar pago.` });
+              continue;
+            } else {
+              await updateDoc(doc(db, "companies", companyId, "bankAccounts", bankAccountId, "transactions", inTx.id), {
+                aiSuggestedAction: "ANTICIPO_PREEXISTENTE_DISPONIBLE",
+                aiReasoning: `Existe el anticipo ${folioStr} ($${Number(matchingAnt.amount || 0).toFixed(2)}, saldo $${antBal.toFixed(2)}) sin conciliar en banco; aplicar/vincular sin crear un cobro nuevo.`,
+                requiresHumanReview: true,
+              });
+              details.push({ txId: inTx.id, action: "ANTICIPO_PREEXISTENTE_REVIEW", documentNumber: folioStr, reasoning: `Anticipo ${folioStr} pendiente requiere validación.` });
+              continue;
+            }
+          }
+
+          const matchingExistingPay = preExistingPayments.find(p =>
+            Math.abs(Number(p.amount || 0) - inAbs) <= 0.05 &&
+            within15Days(p.date || p.createdAt) &&
+            (String(p.bankAccountId || "") === bankAccountId ||
+              scoreDocumentCandidate({
+                txAbsAmount: inAbs,
+                txIsoDate: inIso,
+                txConcept: String(inTx.concept || ""),
+                txReference: String(inTx.reference || ""),
+                bankAccountName: bankName,
+                candAmount: Number(p.amount || 0),
+                candIsoDate: normalizeDateToISO(String(p.date || p.createdAt || "")),
+                candPartyName: String(p.clientName || "Cliente"),
+                candDocNum: String(p.documentNumber || p.id),
+              }).isStrongMatch)
+          );
+          if (matchingExistingPay) {
+            await updateDoc(doc(db, "companies", companyId, "bankAccounts", bankAccountId, "transactions", inTx.id), {
+              aiSuggestedAction: "PAGO_PREEXISTENTE_REVIEW",
+              aiReasoning: `Ya existe el pago ${matchingExistingPay.id} (${matchingExistingPay.documentNumber || ""}, $${Number(matchingExistingPay.amount || 0).toFixed(2)}) sin enlace bancario; vincular en lugar de duplicar ingreso.`,
+              requiresHumanReview: true,
+            });
+            details.push({ txId: inTx.id, action: "PAGO_PREEXISTENTE_REVIEW", documentNumber: String(matchingExistingPay.documentNumber || matchingExistingPay.id), reasoning: "Cobro previo detectado; requiere vinculación sin duplicar." });
+            continue;
+          }
+
+          const matchingAvailEv = preExistingAvailableEvidences.find(ev =>
+            Math.abs(Number(ev.amount || 0) - inAbs) <= 0.05 &&
+            within15Days(ev.date || ev.createdAt)
+          );
+          if (matchingAvailEv) {
+            await updateDoc(doc(db, "companies", companyId, "bankAccounts", bankAccountId, "transactions", inTx.id), {
+              aiSuggestedAction: "EVIDENCIA_CONVERTIR_ANTICIPO",
+              aiReasoning: `Existe evidencia de pago disponible (${matchingAvailEv.id}, ${matchingAvailEv.clientName || "Cliente"}, $${Number(matchingAvailEv.amount || 0).toFixed(2)}). Debe convertirse primero en anticipo antes de aplicarse como pago.`,
+              requiresHumanReview: true,
+            });
+            details.push({ txId: inTx.id, action: "EVIDENCIA_CONVERTIR_ANTICIPO", reasoning: "Evidencia disponible detectada; convertir a anticipo antes de conciliar." });
+            continue;
+          }
 
           if (gateway.isGateway) {
             const batchPool: BatchCandidateDoc[] = availableSales
@@ -1394,7 +1539,9 @@ export async function runClientAiReconciliation(
                       const oData = oSnap.data();
                       const oPaid = Number(oData.paidAmount || 0) + applyAmt;
                       const oUpdates: Record<string, any> = { paidAmount: increment(applyAmt), updatedAt: nowIso };
-                      if (oPaid >= Number(oData.totalAmount || 0) - 0.01) oUpdates.status = "pagado";
+                      if (String(oData.status || "").toLowerCase() !== "remisionado" && oPaid >= Number(oData.totalAmount || 0) - 0.01) {
+                        oUpdates.status = "pagado";
+                      }
                       await updateDoc(oRef, oUpdates);
                     }
                   }

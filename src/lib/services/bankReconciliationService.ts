@@ -23,69 +23,224 @@ export async function unreconcileBankTransaction(
   const matchedIds: string[] = (transaction as any).matchedDocumentIds && (transaction as any).matchedDocumentIds.length > 0
     ? (transaction as any).matchedDocumentIds
     : (docId ? [docId] : []);
+  const matchedAnticipoId = (transaction as any).matchedAnticipoId as string | undefined;
+  const linkedPaymentIds: string[] = Array.isArray((transaction as any).linkedPaymentIds)
+    ? (transaction as any).linkedPaymentIds
+    : [];
+  const createdPaymentIds: string[] = Array.isArray((transaction as any).createdPaymentIds)
+    ? (transaction as any).createdPaymentIds
+    : [];
+  const createdAnticipoApplication = Boolean((transaction as any).createdAnticipoApplication);
 
-  // 1. Inflows (Abonos / Cobros / Lotes TPV / Facturas / Remisiones)
+  // 1. Inflows (Abonos / Cobros / Lotes TPV / Facturas / Remisiones / Anticipos / Pagos preexistentes)
   if (!isCharge) {
-    // 1.1 TPV batch or multi-document remisiones
-    for (const mId of matchedIds) {
-      try {
-        const remRef = doc(db, "companies", companyId, "remisiones", mId);
-        const remSnap = await getDoc(remRef);
-        if (remSnap.exists()) {
-          const remData = remSnap.data();
-          if (remData.bankReconciled || remData.isTpvSale) {
-            await updateDoc(remRef, {
-              bankReconciled: false,
-              reconciledBankTxId: null,
-              reconciledBankAccountId: null,
-              reconciledAt: null,
-            });
-          } else {
-            // Unpaid credit sale remission
-            const currentPaid = remData.paidAmount || 0;
-            const newPaid = Math.max(0, currentPaid - absAmount);
-            await updateDoc(remRef, {
-              paidAmount: newPaid,
-              status: "activa",
-            });
-
-            if (remData.orderId) {
-              try {
-                const orderRef = doc(db, "companies", companyId, "pedidos", remData.orderId);
-                const orderSnap = await getDoc(orderRef);
-                if (orderSnap.exists()) {
-                  const orderPaid = orderSnap.data().paidAmount || 0;
-                  await updateDoc(orderRef, {
-                    paidAmount: Math.max(0, orderPaid - absAmount),
-                    status: "por_surtir",
-                  });
-                }
-              } catch (err) {
-                console.warn("Could not revert parent order paidAmount:", err);
+    // 1.0 Preexisting payments or pure link_anticipo (without new application)
+    if (
+      type === "link_payment" ||
+      (type === "link_anticipo" && !createdAnticipoApplication)
+    ) {
+      for (const pId of linkedPaymentIds) {
+        try {
+          const pRef = doc(db, "companies", companyId, "payments", pId);
+          if ((await getDoc(pRef)).exists()) {
+            await updateDoc(pRef, { bankTransactionId: null, bankReconciled: false, reconciledAt: null });
+          }
+        } catch (e) {
+          console.warn("Could not unlink payment:", pId, e);
+        }
+      }
+      if (matchedAnticipoId) {
+        try {
+          const aRef = doc(db, "companies", companyId, "anticipos", matchedAnticipoId);
+          const aSnap = await getDoc(aRef);
+          if (aSnap.exists()) {
+            await updateDoc(aRef, { bankTransactionId: null, bankReconciled: false, reconciledAt: null });
+            if (aSnap.data().paymentEvidenceId) {
+              const evRef = doc(db, "companies", companyId, "payment_evidences", String(aSnap.data().paymentEvidenceId));
+              if ((await getDoc(evRef)).exists()) {
+                await updateDoc(evRef, { bankTransactionId: null, reconciledAt: null });
               }
+            }
+          }
+        } catch (e) {
+          console.warn("Could not unlink anticipo:", matchedAnticipoId, e);
+        }
+      }
+      for (const mId of matchedIds) {
+        for (const col of ["remisiones", "facturas"] as const) {
+          try {
+            const dRef = doc(db, "companies", companyId, col, mId);
+            const dSnap = await getDoc(dRef);
+            if (dSnap.exists() && dSnap.data().bankReconciled) {
+              await updateDoc(dRef, {
+                bankReconciled: false,
+                reconciledBankTxId: null,
+                reconciledBankAccountId: null,
+                reconciledAt: null,
+              });
+            }
+          } catch (e) {
+            console.warn(`Could not clear bankReconciled on ${col}/${mId}:`, e);
+          }
+        }
+      }
+    } else if (type === "link_anticipo" && matchedAnticipoId) {
+      let revertAmt = 0;
+      for (const cpId of createdPaymentIds) {
+        try {
+          const cpRef = doc(db, "companies", companyId, "payments", cpId);
+          const cpSnap = await getDoc(cpRef);
+          if (cpSnap.exists() && cpSnap.data().status !== "cancelado") {
+            revertAmt += Number(cpSnap.data().amount || 0);
+            await updateDoc(cpRef, {
+              status: "cancelado",
+              canceledAt: new Date().toISOString(),
+              cancelReason: "Desconciliación bancaria",
+            });
+          }
+        } catch (e) {
+          console.warn("Could not cancel created anticipo application payment:", cpId, e);
+        }
+      }
+      try {
+        const aRef = doc(db, "companies", companyId, "anticipos", matchedAnticipoId);
+        const aSnap = await getDoc(aRef);
+        if (aSnap.exists()) {
+          const aData = aSnap.data();
+          const aUpdates: Record<string, any> = {
+            bankTransactionId: null,
+            bankReconciled: false,
+            reconciledAt: null,
+            updatedAt: new Date().toISOString(),
+          };
+          if (revertAmt > 0) {
+            const origAmt = Number(aData.amount || 0);
+            const newBal = Math.round(Math.min(origAmt, Number(aData.balance || 0) + revertAmt) * 100) / 100;
+            const filteredApps = (Array.isArray(aData.applications) ? aData.applications : []).filter(
+              (app: any) => !matchedIds.includes(String(app?.erpDocumentId || ""))
+            );
+            aUpdates.balance = newBal;
+            aUpdates.applications = filteredApps;
+            aUpdates.status = filteredApps.length === 0 || newBal >= origAmt - 0.01 ? "pending" : "partially_applied";
+          }
+          await updateDoc(aRef, aUpdates);
+          if (aData.paymentEvidenceId) {
+            const evRef = doc(db, "companies", companyId, "payment_evidences", String(aData.paymentEvidenceId));
+            if ((await getDoc(evRef)).exists()) {
+              await updateDoc(evRef, { bankTransactionId: null, reconciledAt: null });
             }
           }
         }
       } catch (e) {
-        console.warn("Could not revert remission for id:", mId, e);
+        console.warn("Could not revert anticipo application:", matchedAnticipoId, e);
       }
-    }
 
-    // 1.2 Facturas de venta (invoices)
-    if (docId && type !== "tpv_batch") {
-      try {
-        const fRef = doc(db, "companies", companyId, "facturas", docId);
-        const fSnap = await getDoc(fRef);
-        if (fSnap.exists()) {
-          const currentPaid = fSnap.data().paidAmount || 0;
-          const newPaid = Math.max(0, currentPaid - absAmount);
-          await updateDoc(fRef, {
-            paidAmount: newPaid,
-            status: "por_cobrar",
-          });
+      if (revertAmt > 0) {
+        for (const mId of matchedIds) {
+          if (mId === matchedAnticipoId) continue;
+          for (const col of ["remisiones", "facturas"] as const) {
+            try {
+              const dRef = doc(db, "companies", companyId, col, mId);
+              const dSnap = await getDoc(dRef);
+              if (!dSnap.exists()) continue;
+              const dData = dSnap.data();
+              const dTotal = Number(dData.totalAmount ?? dData.total ?? 0);
+              const newPaid = Math.max(0, Math.round((Number(dData.paidAmount || 0) - revertAmt) * 100) / 100);
+              const dUpdates: Record<string, any> = {
+                paidAmount: newPaid,
+                bankReconciled: false,
+                reconciledBankTxId: null,
+                reconciledBankAccountId: null,
+                reconciledAt: null,
+              };
+              if (newPaid < dTotal - 0.01) {
+                dUpdates.status = col === "remisiones" ? "activa" : "por_cobrar";
+              }
+              await updateDoc(dRef, dUpdates);
+              if (col === "remisiones" && dData.orderId) {
+                const oRef = doc(db, "companies", companyId, "pedidos", String(dData.orderId));
+                const oSnap = await getDoc(oRef);
+                if (oSnap.exists()) {
+                  const oPaid = Math.max(0, Math.round((Number(oSnap.data().paidAmount || 0) - revertAmt) * 100) / 100);
+                  const oUpdates: Record<string, any> = { paidAmount: oPaid };
+                  if (oSnap.data().status !== "remisionado" && oPaid < Number(oSnap.data().totalAmount || 0) - 0.01) {
+                    oUpdates.status = "por_surtir";
+                  }
+                  await updateDoc(oRef, oUpdates);
+                }
+              }
+            } catch (e) {
+              console.warn(`Could not revert ${col}/${mId} on link_anticipo unreconcile:`, e);
+            }
+          }
         }
-      } catch (e) {
-        console.warn("Could not revert factura paidAmount:", e);
+      }
+    } else {
+      // 1.1 TPV batch or multi-document remisiones
+      for (const mId of matchedIds) {
+        try {
+          const remRef = doc(db, "companies", companyId, "remisiones", mId);
+          const remSnap = await getDoc(remRef);
+          if (remSnap.exists()) {
+            const remData = remSnap.data();
+            if (remData.bankReconciled || remData.isTpvSale) {
+              await updateDoc(remRef, {
+                bankReconciled: false,
+                reconciledBankTxId: null,
+                reconciledBankAccountId: null,
+                reconciledAt: null,
+              });
+            } else {
+              // Unpaid credit sale remission
+              const currentPaid = remData.paidAmount || 0;
+              const newPaid = Math.max(0, currentPaid - absAmount);
+              await updateDoc(remRef, {
+                paidAmount: newPaid,
+                status: "activa",
+              });
+
+              if (remData.orderId) {
+                try {
+                  const orderRef = doc(db, "companies", companyId, "pedidos", remData.orderId);
+                  const orderSnap = await getDoc(orderRef);
+                  if (orderSnap.exists()) {
+                    const orderData = orderSnap.data();
+                    const orderPaid = orderData.paidAmount || 0;
+                    const oUpdates: Record<string, any> = {
+                      paidAmount: Math.max(0, orderPaid - absAmount),
+                    };
+                    if (orderData.status !== "remisionado") {
+                      oUpdates.status = "por_surtir";
+                    }
+                    await updateDoc(orderRef, oUpdates);
+                  }
+                } catch (err) {
+                  console.warn("Could not revert parent order paidAmount:", err);
+                }
+              }
+            }
+          }
+        } catch (e) {
+          console.warn("Could not revert remission for id:", mId, e);
+        }
+      }
+
+      // 1.2 Facturas de venta (invoices)
+      if (docId && type !== "tpv_batch") {
+        try {
+          const fRef = doc(db, "companies", companyId, "facturas", docId);
+          const fSnap = await getDoc(fRef);
+          if (fSnap.exists()) {
+            const currentPaid = fSnap.data().paidAmount || 0;
+            const newPaid = Math.max(0, currentPaid - absAmount);
+            await updateDoc(fRef, {
+              paidAmount: newPaid,
+              status: "por_cobrar",
+            });
+          }
+        } catch (e) {
+          console.warn("Could not revert factura paidAmount:", e);
+        }
       }
     }
   }
@@ -252,6 +407,10 @@ export async function unreconcileBankTransaction(
     matchedDocumentType: null,
     reconcileNotes: null,
     reconciledDocId: null,
+    matchedAnticipoId: null,
+    linkedPaymentIds: null,
+    createdPaymentIds: null,
+    createdAnticipoApplication: null,
     matchedAccountId: null,
     accountingAccountId: null,
     reconciledBy: null,

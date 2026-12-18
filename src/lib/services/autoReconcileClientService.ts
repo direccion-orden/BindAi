@@ -15,6 +15,8 @@ import {
   computeRealCfdiVatSplit,
   detectBankInstitution,
   detectGatewaySettlement,
+  detectThirdPartyPayee,
+  extractTransferTrackingKeys,
   findGatewayOrTpvBatchMatch,
   scoreDocumentCandidate,
   type BatchCandidateDoc,
@@ -549,12 +551,29 @@ export async function runClientAiReconciliation(
           const oRef = (item.tx.reference || "").toLowerCase();
           const oCombined = oConcept + " " + oRef;
 
-          // Cruce bidireccional de folios o números de rastreo SPEI / BNET
-          let hasExactRefMatch = false;
-          for (const tok of cTokens) {
-            if (oCombined.includes(tok)) {
-              hasExactRefMatch = true;
-              break;
+          // Excluir pagos a terceros/wallets (ej. STP/Paquetería/Skydrop, OXXO, cajeros) en traspasos bancarios
+          if (isCheckingTransfer) {
+            const cThird = detectThirdPartyPayee(cTx.concept, cTx.reference);
+            const oThird = detectThirdPartyPayee(item.tx.concept, item.tx.reference);
+            if (cThird || oThird) continue;
+          }
+
+          // Cruce estricto SPEI / BNET / tracking tokens normalizados
+          const cSpeiKeys = extractTransferTrackingKeys(`${cTx.concept || ""} ${cTx.reference || ""}`);
+          const oSpeiKeys = extractTransferTrackingKeys(`${item.tx.concept || ""} ${item.tx.reference || ""}`);
+          const oSpeiSet = new Set(oSpeiKeys);
+          const matchedSpeiKeys = cSpeiKeys.filter(k => oSpeiSet.has(k));
+          let hasExactRefMatch = matchedSpeiKeys.length > 0;
+          if (!hasExactRefMatch && cSpeiKeys.length > 0 && oSpeiKeys.length > 0) {
+            // Ambas transacciones tienen clave SPEI explícita y NO coinciden -> descartar conflicto
+            continue;
+          }
+          if (!hasExactRefMatch) {
+            for (const tok of cTokens) {
+              if (oCombined.includes(tok)) {
+                hasExactRefMatch = true;
+                break;
+              }
             }
           }
           if (!hasExactRefMatch) {
@@ -628,9 +647,14 @@ export async function runClientAiReconciliation(
         if (candidates.length > 0) {
           candidates.sort((a, b) => b.score - a.score);
           const best = candidates[0];
+          const runnerUp = candidates[1];
+          const hasAmbiguousTie =
+            Boolean(runnerUp) &&
+            !best.hasExactRefMatch &&
+            runnerUp.score >= best.score - 5;
 
-          // Validación estricta: umbral mínimo de 75 puntos y evidencia inequívoca
-          const isConfidentMatch = best.score >= 75 && (
+          // Validación estricta: bloquear empates ambiguos sin clave SPEI única
+          const isConfidentMatch = !hasAmbiguousTie && best.score >= 75 && (
             best.hasExactRefMatch ||
             (best.hasTransferKeyword && best.score >= 100) ||
             best.isCreditCardPayment
@@ -1156,6 +1180,7 @@ export async function runClientAiReconciliation(
           paidAmount: number;
           outstanding: number;
           isTpvSale: boolean;
+          isEcommerceRem: boolean;
           orderId: string | null;
         }> = [];
 
@@ -1185,6 +1210,7 @@ export async function runClientAiReconciliation(
               paidAmount: paid,
               outstanding,
               isTpvSale: false,
+              isEcommerceRem: false,
               orderId: f.orderId || null,
             });
           });
@@ -1193,22 +1219,30 @@ export async function runClientAiReconciliation(
             const r = d.data() as any;
             const st = String(r.status || "").trim().toLowerCase();
             if (st === "cancelada" || st === "cancelado" || r.bankReconciled === true) return;
+            const docNum = String(r.remissionNumber || r.number || d.id);
+            const isEcommerceRem =
+              /^ECOM-/i.test(docNum) ||
+              /shopify|ecommerce|web|tienda/i.test(String(r.channel || r.origin || r.source || ""));
             const total = Number(r.totalAmount ?? r.total ?? 0);
             const paid = Number(r.paidAmount ?? 0);
             const outstanding = Math.round((total - paid) * 100) / 100;
-            const isUnpaidCredit = st !== "facturada" && st !== "pagada" && outstanding >= 0.01;
+            const isUnpaidCredit = !isEcommerceRem && st !== "facturada" && st !== "pagada" && outstanding >= 0.01;
             const rPays = Array.isArray(r.payments) ? r.payments : [];
             const cardPays = rPays.filter((p: any) => isCardMethod(p?.method));
             const hasCard = cardPays.length > 0 || isCardMethod(r.paymentMethod);
-            if (!isUnpaidCredit && !hasCard) return;
-            const isTpvSale = !isUnpaidCredit && hasCard;
+            if (!isUnpaidCredit && !hasCard && !isEcommerceRem) return;
+            const isTpvSale = !isUnpaidCredit && !isEcommerceRem && hasCard;
             const cardTotal = cardPays.reduce((s: number, p: any) => s + Number(p?.amount || 0), 0);
-            const effectiveOut = isTpvSale ? Math.round((cardTotal > 0 ? cardTotal : total) * 100) / 100 : outstanding;
+            const effectiveOut = isEcommerceRem
+              ? Math.round(total * 100) / 100
+              : isTpvSale
+              ? Math.round((cardTotal > 0 ? cardTotal : total) * 100) / 100
+              : outstanding;
             if (effectiveOut < 0.01) return;
             unpaidSalesCandidates.push({
               id: d.id,
               collection: "remisiones",
-              docNum: String(r.remissionNumber || r.number || d.id),
+              docNum,
               clientId: r.clientId || null,
               clientName: String(r.clientName || "Cliente"),
               clientRfc: "",
@@ -1217,6 +1251,7 @@ export async function runClientAiReconciliation(
               paidAmount: paid,
               outstanding: effectiveOut,
               isTpvSale,
+              isEcommerceRem,
               orderId: r.orderId || null,
             });
           });
@@ -1241,7 +1276,7 @@ export async function runClientAiReconciliation(
 
           if (gateway.isGateway) {
             const batchPool: BatchCandidateDoc[] = availableSales
-              .filter(c => c.isTpvSale || c.collection === "remisiones")
+              .filter(c => c.isEcommerceRem || c.isTpvSale || c.collection === "remisiones")
               .map(c => ({
                 id: c.id,
                 documentNumber: c.docNum,
@@ -1249,6 +1284,7 @@ export async function runClientAiReconciliation(
                 amount: c.outstanding,
                 clientName: c.clientName,
                 isTpvSale: c.isTpvSale,
+                channelHint: c.isEcommerceRem ? "ecommerce" : undefined,
               }));
             const batch = findGatewayOrTpvBatchMatch(inAbs, inIso, batchPool, { isGateway: true });
             if (batch && (batch.matchType === "exact_single" || batch.matchType === "exact_combo")) {
@@ -1266,6 +1302,7 @@ export async function runClientAiReconciliation(
             }
           } else {
             const exactSalesMatches = availableSales
+              .filter(c => !c.isEcommerceRem)
               .map(c => ({
                 cand: c,
                 scored: scoreDocumentCandidate({

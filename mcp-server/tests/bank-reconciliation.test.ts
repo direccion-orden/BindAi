@@ -885,4 +885,167 @@ describe("Bank Reconciliation MCP Tools", () => {
 
     await client.close();
   });
+
+  it("handles round-2 ChatGPT findings: digital-prefixed SHOPIFY PAYMENTS Ecom-* window, PUNTO/304d exclusion, identity-less CFDI, and SPEI/Skydrop transfer guards", async () => {
+    mockData.store.bankAccounts["ba-bajio"] = {
+      name: "BanBajio",
+      type: "bank",
+      currency: "MXN",
+      initialBalance: 10000,
+      balance: 10000,
+      accountId: "acc-102-1",
+    };
+    mockData.txStore["ba-bajio"] = {
+      "tx-bajio-in-2000": {
+        date: "2026-12-03",
+        concept: "SPEI Recibido: Institucion contraparte: BBVA MEXICO Ordenante: DMG CAPITAL Referencia: 312260 Clave de Rastreo: BNET01002612030040430441 Concepto del Pago: Traspaso",
+        reference: "",
+        amount: 2000,
+        type: "INCOME",
+        reconciled: false,
+      },
+    };
+    mockData.txStore["ba-bbva"]["tx-bbva-2000-ok"] = {
+      date: "2026-12-03",
+      concept: "SPEI ENVIADO BAJIO/0040430441  030 0312260Traspaso",
+      reference: "0040430441",
+      amount: -2000,
+      type: "EXPENSE",
+      reconciled: false,
+    };
+    mockData.txStore["ba-bbva"]["tx-bbva-2000-wrong-spei"] = {
+      date: "2026-12-04",
+      concept: "SPEI ENVIADO BAJIO/0034106355  030 0412260Traspaso",
+      reference: "0034106355",
+      amount: -2000,
+      type: "EXPENSE",
+      reconciled: false,
+    };
+    mockData.txStore["ba-bbva"]["tx-bbva-2000-skydrop"] = {
+      date: "2026-12-03",
+      concept: "SPEI ENVIADO STP/0035379574 646 Paqueteria SKYDROP",
+      reference: "",
+      amount: -2000,
+      type: "EXPENSE",
+      reconciled: false,
+    };
+
+    mockData.store.expenses["exp-punto-304d"] = {
+      documentNumber: "GAS-14292",
+      vendorName: "PUNTO VALLE",
+      concept: "ESTAC PUNTO VALLE",
+      amount: 35,
+      paidAmount: 0,
+      status: "pending",
+      date: "2026-02-15",
+    };
+    mockData.txStore["ba-bbva"]["tx-tpv-1329"] = {
+      date: "2026-12-16",
+      concept: "IVA TASA DE DESC DEBITO/174844672 TERMINALES PUNTO DE VENTA",
+      reference: "",
+      amount: -13.29,
+      type: "EXPENSE",
+      reconciled: false,
+    };
+
+    mockData.store.expenses_inbox["cfdi-no-id"] = {
+      invoiceNumber: "ZZ-9988",
+      emisorName: "Otro Emisor Completamente Ajeno",
+      total: 777,
+      paidAmount: 0,
+      status: "pending",
+      date: "2026-12-14",
+      concept: "Concepto generico",
+    };
+    mockData.txStore["ba-bbva"]["tx-out-777"] = {
+      date: "2026-12-15",
+      concept: "CARGO DIVERSO 777",
+      reference: "REF-777",
+      amount: -777,
+      type: "EXPENSE",
+      reconciled: false,
+    };
+
+    mockData.store.remisiones["rem-ecom-1"] = {
+      remissionNumber: "Ecom-4390",
+      clientId: "cli-ecom",
+      clientName: "Cliente Shopify 1",
+      status: "activa",
+      totalAmount: 17688.05,
+      paidAmount: 17688.05,
+      createdAt: "2026-12-11T12:00:00Z",
+    };
+    mockData.store.remisiones["rem-ecom-2"] = {
+      remissionNumber: "Ecom-4395",
+      clientId: "cli-ecom",
+      clientName: "Cliente Shopify 2",
+      status: "activa",
+      totalAmount: 15823.10,
+      paidAmount: 15823.10,
+      createdAt: "2026-12-12T12:00:00Z",
+    };
+    mockData.store.remisiones["rem-ecom-3"] = {
+      remissionNumber: "Ecom-4401",
+      clientId: "cli-ecom",
+      clientName: "Cliente Shopify 3",
+      status: "activa",
+      totalAmount: 37237.31,
+      paidAmount: 37237.31,
+      createdAt: "2026-12-13T12:00:00Z",
+    };
+    mockData.txStore["ba-bbva"]["tx-shopify-real"] = {
+      date: "2026-12-16",
+      concept: "SPEI RECIBIDOCITI MEXICO/0172388039  124 6354744SHOPIFY PAYMENTS",
+      reference: "SPEI RECIBIDOCITI MEXICO/0172388039  124 6354744SHOPIFY PAYMENTS",
+      amount: 68840.55,
+      type: "INCOME",
+      reconciled: false,
+    };
+
+    const token = await mintOAuthToken(baseUrl);
+    const transport = new StreamableHTTPClientTransport(new URL(`${baseUrl}/mcp`), {
+      requestInit: { headers: { Authorization: `Bearer ${token}` } },
+    });
+    const client = new Client({ name: "round2-audit-client", version: "1.0.0" });
+    await client.connect(transport);
+
+    const bajioRes = await client.callTool({
+      name: "find_reconciliation_candidates",
+      arguments: { bankAccountId: "ba-bajio", transactionId: "tx-bajio-in-2000", includeCatalogs: false },
+    });
+    const bajioData = JSON.parse(((bajioRes.content as { text?: string }[])[0]?.text || "{}")) as { data: any };
+    assert.equal(bajioData.data.transferCandidates.length, 1);
+    assert.equal(bajioData.data.transferCandidates[0].id, "tx-bbva-2000-ok");
+    assert.equal(bajioData.data.transferCandidates[0].score, 100);
+    assert.equal(bajioData.data.transferCandidates[0].isStrongMatch, true);
+
+    const tpvRes = await client.callTool({
+      name: "find_reconciliation_candidates",
+      arguments: { bankAccountId: "ba-bbva", transactionId: "tx-tpv-1329", includeCatalogs: false, includeWeakCandidates: true },
+    });
+    const tpvData = JSON.parse(((tpvRes.content as { text?: string }[])[0]?.text || "{}")) as { data: any };
+    assert.equal(tpvData.data.documentCandidates.find((d: any) => d.id === "exp-punto-304d"), undefined);
+
+    const exactRes = await client.callTool({
+      name: "find_reconciliation_candidates",
+      arguments: { bankAccountId: "ba-bbva", transactionId: "tx-out-777", includeCatalogs: false },
+    });
+    const exactData = JSON.parse(((exactRes.content as { text?: string }[])[0]?.text || "{}")) as { data: any };
+    const noIdDoc = exactData.data.documentCandidates.find((d: any) => d.id === "cfdi-no-id");
+    assert.ok(noIdDoc);
+    assert.equal(noIdDoc.isStrongMatch, false);
+
+    const shopRealRes = await client.callTool({
+      name: "find_reconciliation_candidates",
+      arguments: { bankAccountId: "ba-bbva", transactionId: "tx-shopify-real", includeCatalogs: false },
+    });
+    const shopRealData = JSON.parse(((shopRealRes.content as { text?: string }[])[0]?.text || "{}")) as { data: any };
+    assert.equal(shopRealData.data.transaction.settlementType, "gateway_batch");
+    assert.equal(shopRealData.data.transaction.gatewayName, "Shopify Payments");
+    assert.ok(shopRealData.data.batchSuggestion);
+    assert.equal(shopRealData.data.batchSuggestion.matchType, "gateway_net_window");
+    assert.deepEqual(shopRealData.data.batchSuggestion.documentIds, ["rem-ecom-1", "rem-ecom-2", "rem-ecom-3"]);
+
+    await client.close();
+  });
 });

@@ -597,7 +597,7 @@ describe("Bank Reconciliation MCP Tools", () => {
     const client = new Client({ name: "precision-client", version: "1.0.0" });
     await client.connect(transport);
 
-    const res = await client.callTool({
+    const resDefault = await client.callTool({
       name: "find_reconciliation_candidates",
       arguments: {
         bankAccountId: "ba-bbva",
@@ -605,16 +605,35 @@ describe("Bank Reconciliation MCP Tools", () => {
         includeCatalogs: false,
       },
     });
-    assert.notEqual(res.isError, true);
-    const parsed = JSON.parse(((res.content as { text?: string }[])[0]?.text || "{}")) as { data: any };
+    assert.notEqual(resDefault.isError, true);
+    const parsedDefault = JSON.parse(((resDefault.content as { text?: string }[])[0]?.text || "{}")) as { data: any };
 
-    const doc6111 = parsed.data.documentCandidates.find((d: any) => d.id === "cfdi-6111");
+    assert.equal(
+      parsedDefault.data.documentCandidates.find((d: any) => d.id === "cfdi-6111"),
+      undefined
+    );
+
+    const badTransfer = parsedDefault.data.transferCandidates.find((t: any) => t.id === "tx-6111-other");
+    assert.equal(badTransfer, undefined);
+
+    const resWeak = await client.callTool({
+      name: "find_reconciliation_candidates",
+      arguments: {
+        bankAccountId: "ba-bbva",
+        transactionId: "tx-6108",
+        includeCatalogs: false,
+        includeWeakCandidates: true,
+      },
+    });
+    assert.notEqual(resWeak.isError, true);
+    const parsedWeak = JSON.parse(((resWeak.content as { text?: string }[])[0]?.text || "{}")) as { data: any };
+
+    const doc6111 = parsedWeak.data.documentCandidates.find((d: any) => d.id === "cfdi-6111");
     assert.ok(doc6111);
+    assert.equal(doc6111.isStrongMatch, false);
     assert.equal(doc6111.reasons.includes("Importe exacto"), false);
     assert.ok(doc6111.reasons.some((r: string) => r.includes("dif. $0.03")));
-
-    const badTransfer = parsed.data.transferCandidates.find((t: any) => t.id === "tx-6111-other");
-    assert.equal(badTransfer, undefined);
+    assert.ok(Array.isArray(doc6111.mismatchWarnings) && doc6111.mismatchWarnings.length > 0);
 
     await client.close();
   });
@@ -683,6 +702,186 @@ describe("Bank Reconciliation MCP Tools", () => {
     assert.notEqual(res2.isError, true);
     assert.equal(mockData.store.expenses["exp-grp-1"].status, "cancelado");
     assert.equal(mockData.store.outflows["out-grp-1"], undefined);
+
+    await client.close();
+  });
+
+  it("blocks S.A./E.R. counterparty false positives across banks and detects Shopify Payments batch inflows + coverage warnings", async () => {
+    mockData.store.bankAccounts["ba-bbva"].lastSync = "2026-12-16T18:00:00Z";
+    mockData.store.expenses["exp-banregio-sa"] = {
+      documentNumber: "EXP-BANREGIO-1329",
+      vendorName: "Banco Regional, S.A., E.R. Banregio",
+      concept: "Comision Banregio",
+      amount: 13.29,
+      paidAmount: 0,
+      status: "pending",
+      date: "2026-12-10",
+    };
+    mockData.txStore["ba-bbva"]["tx-bbva-1329"] = {
+      date: "2026-12-10",
+      concept: "TASA DE INTERES POR SOBREGIRO TRANSFER",
+      reference: "REF-1329",
+      amount: -13.29,
+      type: "EXPENSE",
+      reconciled: false,
+    };
+
+    mockData.store.remisiones["rem-shop-1"] = {
+      remissionNumber: "REM-SHOP-1",
+      clientId: "cli-web",
+      clientName: "SHOPIFY WEB",
+      status: "activa",
+      totalAmount: 40000,
+      paidAmount: 0,
+      date: "2026-12-13",
+    };
+    mockData.store.remisiones["rem-shop-2"] = {
+      remissionNumber: "REM-SHOP-2",
+      clientId: "cli-web",
+      clientName: "TIENDA ONLINE",
+      status: "activa",
+      totalAmount: 31200,
+      paidAmount: 0,
+      date: "2026-12-14",
+    };
+    mockData.store.remisiones["rem-tpv-small"] = {
+      remissionNumber: "REM-TPV-SMALL",
+      clientId: "cli-pos",
+      clientName: "PUBLICO EN GENERAL",
+      status: "pagada",
+      paymentMethod: "Tarjeta de Crédito",
+      totalAmount: 850,
+      paidAmount: 850,
+      date: "2026-12-15",
+    };
+    mockData.txStore["ba-bbva"]["tx-shopify-in"] = {
+      date: "2026-12-15",
+      concept: "ABONO SHOPIFY PAYMENTS SETTLEMENT",
+      reference: "SHOP-BATCH-15",
+      amount: 68840.55,
+      type: "INCOME",
+      reconciled: false,
+    };
+
+    const token = await mintOAuthToken(baseUrl);
+    const transport = new StreamableHTTPClientTransport(new URL(`${baseUrl}/mcp`), {
+      requestInit: { headers: { Authorization: `Bearer ${token}` } },
+    });
+    const client = new Client({ name: "audit-guards-client", version: "1.0.0" });
+    await client.connect(transport);
+
+    const saDefault = await client.callTool({
+      name: "find_reconciliation_candidates",
+      arguments: { bankAccountId: "ba-bbva", transactionId: "tx-bbva-1329", includeCatalogs: false },
+    });
+    const saDefaultData = JSON.parse(((saDefault.content as { text?: string }[])[0]?.text || "{}")) as { data: any };
+    assert.equal(
+      saDefaultData.data.documentCandidates.find((d: any) => d.id === "exp-banregio-sa"),
+      undefined
+    );
+
+    const saWeak = await client.callTool({
+      name: "find_reconciliation_candidates",
+      arguments: {
+        bankAccountId: "ba-bbva",
+        transactionId: "tx-bbva-1329",
+        includeCatalogs: false,
+        includeWeakCandidates: true,
+      },
+    });
+    const saWeakData = JSON.parse(((saWeak.content as { text?: string }[])[0]?.text || "{}")) as { data: any };
+    const banregioCand = saWeakData.data.documentCandidates.find((d: any) => d.id === "exp-banregio-sa");
+    assert.ok(banregioCand);
+    assert.equal(banregioCand.isStrongMatch, false);
+    assert.ok(banregioCand.mismatchWarnings.some((w: string) => w.includes("Institución bancaria distinta")));
+
+    const shopifyRes = await client.callTool({
+      name: "find_reconciliation_candidates",
+      arguments: { bankAccountId: "ba-bbva", transactionId: "tx-shopify-in", includeCatalogs: false },
+    });
+    const shopifyData = JSON.parse(((shopifyRes.content as { text?: string }[])[0]?.text || "{}")) as { data: any };
+    assert.equal(shopifyData.data.transaction.settlementType, "gateway_batch");
+    assert.equal(shopifyData.data.transaction.gatewayName, "Shopify Payments");
+    assert.ok(shopifyData.data.batchSuggestion);
+    assert.equal(shopifyData.data.batchSuggestion.matchType, "gateway_net_window");
+    assert.deepEqual(
+      [...shopifyData.data.batchSuggestion.documentIds].sort(),
+      ["rem-shop-1", "rem-shop-2"]
+    );
+    assert.equal(
+      shopifyData.data.documentCandidates.find((d: any) => d.id === "rem-tpv-small"),
+      undefined
+    );
+
+    const listRes = await client.callTool({
+      name: "list_bank_transactions",
+      arguments: {
+        bankAccountId: "ba-bbva",
+        period: {
+          startDate: "2026-12-17",
+          endDate: "2026-12-20",
+        },
+        search: "523.33",
+      },
+    });
+    const listData = JSON.parse(((listRes.content as { text?: string }[])[0]?.text || "{}")) as {
+      data: any;
+      metadata: { warnings: string[] };
+    };
+    assert.ok(listData.data.coverage);
+    assert.equal(listData.data.coverage.accounts[0].lastSync, "2026-12-16T18:00:00Z");
+    assert.ok(listData.data.coverage.accounts[0].latestTransactionDate <= "2026-12-16");
+    assert.ok(listData.metadata.warnings.some((w) => w.includes("movimientos registrados hasta")));
+
+    await client.close();
+  });
+
+  it("uses real CFDI zero-VAT split when matching exempt expenses without explicit vatRate", async () => {
+    mockData.store.expenses_inbox["cfdi-exempt"] = {
+      invoiceNumber: "EX-900",
+      emisorName: "Seguro Medico Exempt",
+      total: 1000,
+      subtotal: 1000,
+      tax: 0,
+      paidAmount: 0,
+      status: "pending",
+      date: "2026-12-15",
+      concept: "Poliza exenta de IVA",
+    };
+    mockData.txStore["ba-bbva"]["tx-out-exempt"] = {
+      date: "2026-12-15",
+      concept: "PAGO SEGURO MEDICO EXEMPT EX-900",
+      reference: "EX-900",
+      amount: -1000,
+      type: "EXPENSE",
+      reconciled: false,
+    };
+
+    const token = await mintOAuthToken(baseUrl);
+    const transport = new StreamableHTTPClientTransport(new URL(`${baseUrl}/mcp`), {
+      requestInit: { headers: { Authorization: `Bearer ${token}` } },
+    });
+    const client = new Client({ name: "vat-split-client", version: "1.0.0" });
+    await client.connect(transport);
+
+    const recRes = await client.callTool({
+      name: "reconcile_bank_transaction",
+      arguments: {
+        bankAccountId: "ba-bbva",
+        transactionIds: ["tx-out-exempt"],
+        mode: "match",
+        documentIds: ["cfdi-exempt"],
+        accountingAccountId: "acc-501-1",
+        locationId: "loc-1",
+      },
+    });
+    assert.notEqual(recRes.isError, true);
+    const recData = JSON.parse(((recRes.content as { text?: string }[])[0]?.text || "{}")) as { data: any };
+    const createdExp = mockData.store.expenses[recData.data.createdExpenseId] as any;
+    const createdJe = mockData.store.journal_entries[recData.data.createdJournalEntryIds[0]] as any;
+    assert.equal(createdExp.vatRate, 0);
+    assert.equal(createdJe.entries.length, 2);
+    assert.equal(createdJe.entries[0].debit, 1000);
 
     await client.close();
   });

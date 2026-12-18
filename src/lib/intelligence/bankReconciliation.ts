@@ -4,6 +4,14 @@ import { findBankAccountingAccount, isCreditAccount } from "../../types/bank";
 import { parseCfdiItems } from "../cfdi/parseInvoiceItems";
 import { cleanText, formatDateDDMMYY, normalizeDate } from "../services/bankTransactionMatcher";
 import {
+  computeRealCfdiVatSplit,
+  detectGatewaySettlement,
+  findGatewayOrTpvBatchMatch,
+  scoreDocumentCandidate,
+  type BatchCandidateDoc,
+  type GatewayBatchSuggestion,
+} from "../services/reconciliationMatchingCore";
+import {
   daysBetweenISO,
   getMexicoTodayISO,
   isISODateInRange,
@@ -161,7 +169,7 @@ export async function listBankAccounts(
   options?: { includeCredit?: boolean }
 ): Promise<IntelligenceResult<ListBankAccountsData>> {
   const [rawAccounts, ledgerAccounts] = await Promise.all([
-    fetchCompanyCollection(db, companyId, "bankAccounts"),
+    fetchCompanyCollection(db, companyId, "bankAccounts", 0),
     fetchCompanyCollection(db, companyId, "accounts"),
   ]);
 
@@ -171,7 +179,7 @@ export async function listBankAccounts(
   const txEntries = await Promise.all(
     rawAccounts.map(async (acc) => ({
       acc,
-      txs: await fetchBankAccountTransactions(db, companyId, acc.id),
+      txs: await fetchBankAccountTransactions(db, companyId, acc.id, 0),
     }))
   );
 
@@ -304,6 +312,16 @@ export interface BankTransactionRow {
   aiConfidenceScore: number | null;
 }
 
+export interface BankAccountCoverageInfo {
+  bankAccountId: string;
+  bankAccountName: string;
+  syncProvider: string | null;
+  lastSync: string | null;
+  earliestTransactionDate: string | null;
+  latestTransactionDate: string | null;
+  totalTransactionsInAccount: number;
+}
+
 export interface ListBankTransactionsData {
   transactions: BankTransactionRow[];
   totalMatched: number;
@@ -313,6 +331,10 @@ export interface ListBankTransactionsData {
     outflows: number;
     net: number;
   };
+  coverage: {
+    accounts: BankAccountCoverageInfo[];
+    note: string;
+  };
 }
 
 export async function listBankTransactions(
@@ -320,7 +342,7 @@ export async function listBankTransactions(
   companyId: string,
   options?: ListBankTransactionsOptions
 ): Promise<IntelligenceResult<ListBankTransactionsData>> {
-  const bankAccounts = await fetchCompanyCollection(db, companyId, "bankAccounts");
+  const bankAccounts = await fetchCompanyCollection(db, companyId, "bankAccounts", 0);
   let targetAccounts = bankAccounts;
 
   if (options?.bankAccountId) {
@@ -345,10 +367,11 @@ export async function listBankTransactions(
   const txGroups = await Promise.all(
     targetAccounts.map(async (acc) => ({
       acc,
-      txs: await fetchBankAccountTransactions(db, companyId, acc.id),
+      txs: await fetchBankAccountTransactions(db, companyId, acc.id, 0),
     }))
   );
 
+  const coverageAccounts: BankAccountCoverageInfo[] = [];
   const matched: BankTransactionRow[] = [];
   let inflowsSum = 0;
   let outflowsSum = 0;
@@ -356,6 +379,36 @@ export async function listBankTransactions(
   for (const { acc, txs } of txGroups) {
     scanned += txs.length;
     const accName = resolveAccountName(acc);
+
+    let earliestTransactionDate: string | null = null;
+    let latestTransactionDate: string | null = null;
+    for (const rawTx of txs) {
+      const d = getTxIsoDate(rawTx);
+      if (/^\d{4}-\d{2}-\d{2}$/.test(d)) {
+        if (!earliestTransactionDate || d < earliestTransactionDate) earliestTransactionDate = d;
+        if (!latestTransactionDate || d > latestTransactionDate) latestTransactionDate = d;
+      }
+    }
+
+    coverageAccounts.push({
+      bankAccountId: acc.id,
+      bankAccountName: accName,
+      syncProvider: acc.syncProvider ? String(acc.syncProvider) : null,
+      lastSync: acc.lastSync ? String(acc.lastSync) : null,
+      earliestTransactionDate,
+      latestTransactionDate,
+      totalTransactionsInAccount: txs.length,
+    });
+
+    if (
+      appliedRange?.endDate &&
+      latestTransactionDate &&
+      appliedRange.endDate > latestTransactionDate
+    ) {
+      warnings.push(
+        `La cuenta '${accName}' tiene movimientos registrados hasta ${latestTransactionDate}${acc.lastSync ? ` (última sync: ${String(acc.lastSync)})` : ""}. Si un movimiento más reciente no aparece, puede no estar sincronizado o importado aún en BusinessFlow (no implica que no exista o no esté pagado).`
+      );
+    }
 
     for (const tx of txs) {
       const isRec = tx.reconciled === true;
@@ -434,6 +487,17 @@ export async function listBankTransactions(
     );
   }
 
+  const coverageDates = coverageAccounts
+    .map((c) => c.latestTransactionDate)
+    .filter((d): d is string => Boolean(d))
+    .sort();
+  const maxCoverageDate = coverageDates[coverageDates.length - 1] || null;
+  if (matched.length === 0 && maxCoverageDate && (options?.search || options?.minAmount !== undefined)) {
+    warnings.push(
+      `Sin coincidencias visibles en BusinessFlow (corte máximo de movimientos en cuenta(s): ${maxCoverageDate}). Verifica si el movimiento ya fue sincronizado o importado antes de concluir que no se pagó.`
+    );
+  }
+
   return buildResult(
     companyId,
     {
@@ -444,6 +508,12 @@ export async function listBankTransactions(
         inflows: roundMoney(inflowsSum),
         outflows: roundMoney(outflowsSum),
         net: roundMoney(inflowsSum - outflowsSum),
+      },
+      coverage: {
+        accounts: coverageAccounts,
+        note: maxCoverageDate
+          ? `Lectura fresca de Firestore sin caché. Movimientos disponibles hasta ${maxCoverageDate}; fechas posteriores pueden estar pendientes de sincronización/importación bancaria.`
+          : "Lectura fresca de Firestore sin caché. Sin movimientos importados/sincronizados en las cuentas consultadas.",
       },
     },
     scanned,
@@ -472,7 +542,9 @@ export interface CandidateMatchItem {
   targetBankAccountId?: string;
   targetBankAccountName?: string;
   score: number;
+  isStrongMatch: boolean;
   reasons: string[];
+  mismatchWarnings: string[];
 }
 
 export interface FindReconciliationCandidatesData {
@@ -488,76 +560,17 @@ export interface FindReconciliationCandidatesData {
     absAmount: number;
     direction: "income" | "expense";
     reconciled: boolean;
+    settlementType: "standard" | "gateway_batch";
+    gatewayName: string | null;
   };
   documentCandidates: CandidateMatchItem[];
   transferCandidates: CandidateMatchItem[];
+  batchSuggestion: GatewayBatchSuggestion | null;
   catalogs?: {
     accountingAccounts: { id: string; code: string; name: string; type: string }[];
     locations: { id: string; name: string }[];
     vendors: { id: string; name: string; rfc: string | null }[];
   };
-}
-
-function scoreCandidateMatch(
-  tx: { absAmount: number; isoDate: string; searchable: string },
-  cand: { amount: number; isoDate: string; partyName: string; docNum: string; extraText?: string; isTpvSale?: boolean }
-): { score: number; reasons: string[] } {
-  let score = 0;
-  const reasons: string[] = [];
-
-  const diff = roundMoney(Math.abs(cand.amount - tx.absAmount));
-  if (diff < 0.01) {
-    score += 55;
-    reasons.push("Importe exacto");
-  } else if (diff <= 0.05) {
-    score += 46;
-    reasons.push(`Importe cercano (dif. $${diff.toFixed(2)})`);
-  } else if (diff <= 1.0) {
-    score += 40;
-    reasons.push(`Importe casi exacto (dif. $${diff.toFixed(2)})`);
-  } else if (tx.absAmount > 0 && diff / tx.absAmount <= 0.05) {
-    score += 25;
-    reasons.push("Diferencia de importe <= 5%");
-  } else if (cand.isTpvSale && cand.amount > 0 && tx.absAmount > 0 && tx.absAmount < cand.amount && tx.absAmount >= cand.amount * 0.93) {
-    score += 20;
-    reasons.push("Posible liquidación TPV neta de comisión");
-  }
-
-  const docClean = cleanText(cand.docNum);
-  if (docClean.length >= 3 && tx.searchable.includes(docClean)) {
-    score += 35;
-    reasons.push(`Folio '${cand.docNum}' coincide con concepto/referencia`);
-  }
-
-  const words = normalizeText(cand.partyName)
-    .split(/\s+/)
-    .filter((w) => w.length >= 4 && !["sa", "cv", "sc", "sapi", "de", "rl", "mexico"].includes(w));
-  const matchedWords = words.filter((w) => tx.searchable.includes(cleanText(w)));
-  if (matchedWords.length > 0) {
-    score += Math.min(30, matchedWords.length * 15);
-    reasons.push(`Contraparte coincide (${matchedWords.slice(0, 2).join(", ")})`);
-  }
-
-  if (cand.extraText) {
-    const rfcClean = cleanText(cand.extraText);
-    if (rfcClean.length >= 8 && tx.searchable.includes(rfcClean)) {
-      score += 25;
-      reasons.push("RFC coincide");
-    }
-  }
-
-  if (/^\d{4}-\d{2}-\d{2}$/.test(tx.isoDate) && /^\d{4}-\d{2}-\d{2}$/.test(cand.isoDate)) {
-    const days = Math.abs(daysBetweenISO(cand.isoDate, tx.isoDate));
-    if (days <= 3) {
-      score += 15;
-      reasons.push(`Fecha cercana (${days} días)`);
-    } else if (days <= 10) {
-      score += 8;
-      reasons.push(`Fecha en ventana (${days} días)`);
-    }
-  }
-
-  return { score: Math.min(100, score), reasons };
 }
 
 export async function findReconciliationCandidates(
@@ -568,9 +581,10 @@ export async function findReconciliationCandidates(
     transactionId: string;
     candidateLimit?: number;
     includeCatalogs?: boolean;
+    includeWeakCandidates?: boolean;
   }
 ): Promise<IntelligenceResult<FindReconciliationCandidatesData>> {
-  const bankAccounts = await fetchCompanyCollection(db, companyId, "bankAccounts");
+  const bankAccounts = await fetchCompanyCollection(db, companyId, "bankAccounts", 0);
   const bankAcc = bankAccounts.find((a) => a.id === input.bankAccountId);
   if (!bankAcc) {
     throw new Error(`No se encontró la cuenta bancaria '${input.bankAccountId}'.`);
@@ -592,14 +606,16 @@ export async function findReconciliationCandidates(
   }
 
   const txRaw: RawRecord = { id: txSnap.id, ...(txSnap.data() || {}) };
+  const bankAccountName = resolveAccountName(bankAcc);
   const amt = roundMoney(toNumber(txRaw.amount, 0));
   const absAmount = roundMoney(Math.abs(amt));
   const isCharge = amt < 0;
   const isoDate = getTxIsoDate(txRaw);
   const concept = String(txRaw.concept || "");
   const reference = String(txRaw.reference || "");
-  const searchable = cleanText(`${concept} ${reference}`);
   const limit = Math.min(Math.max(input.candidateLimit || 15, 1), 50);
+  const includeWeak = input.includeWeakCandidates === true;
+  const gatewayInfo = !isCharge ? detectGatewaySettlement(concept, reference) : { isGateway: false, gatewayName: null };
 
   const [accounts, locations, vendors] = await Promise.all([
     fetchCompanyCollection(db, companyId, "accounts"),
@@ -609,11 +625,18 @@ export async function findReconciliationCandidates(
   let scanned = bankAccounts.length + 1 + accounts.length + locations.length + vendors.length;
 
   const docCandidates: CandidateMatchItem[] = [];
+  const batchPool: BatchCandidateDoc[] = [];
+  const warnings: string[] = [];
+  if (gatewayInfo.isGateway) {
+    warnings.push(
+      `Depósito detectado como liquidación por lote de pasarela/terminal (${gatewayInfo.gatewayName}). Debe cotejarse contra el lote neto de pedidos/remisiones y su comisión, no contra una venta individual suelta.`
+    );
+  }
 
   if (!isCharge) {
     const [facturas, remisiones] = await Promise.all([
-      fetchCompanyCollection(db, companyId, "facturas"),
-      fetchCompanyCollection(db, companyId, "remisiones"),
+      fetchCompanyCollection(db, companyId, "facturas", 0),
+      fetchCompanyCollection(db, companyId, "remisiones", 0),
     ]);
     scanned += facturas.length + remisiones.length;
 
@@ -628,10 +651,21 @@ export async function findReconciliationCandidates(
       const docNum = String(f.invoiceNumber || f.folio || f.id);
       const party = String(f.clientName || f.receptorName || "Cliente");
       const candDate = normalizeDate(f.date ?? f.createdAt, "");
-      const { score, reasons } = scoreCandidateMatch(
-        { absAmount, isoDate, searchable },
-        { amount: outstanding, isoDate: candDate, partyName: party, docNum, extraText: String(f.clientRfc || f.rfc || "") }
-      );
+      const scored = scoreDocumentCandidate({
+        txAbsAmount: absAmount,
+        txIsoDate: isoDate,
+        txConcept: concept,
+        txReference: reference,
+        bankAccountName,
+        candAmount: outstanding,
+        candIsoDate: candDate,
+        candPartyName: party,
+        candDocNum: docNum,
+        candExtraRfc: String(f.clientRfc || f.rfc || ""),
+      });
+
+      if (!scored.hasNonDateEvidence) continue;
+      if (!includeWeak && !scored.isStrongMatch) continue;
 
       docCandidates.push({
         candidateKind: "document",
@@ -644,8 +678,10 @@ export async function findReconciliationCandidates(
         totalAmount: total,
         paidAmount: paid,
         outstandingAmount: outstanding,
-        score,
-        reasons,
+        score: scored.score,
+        isStrongMatch: scored.isStrongMatch,
+        reasons: scored.reasons,
+        mismatchWarnings: scored.mismatchWarnings,
       });
     }
 
@@ -670,10 +706,36 @@ export async function findReconciliationCandidates(
       const docNum = String(r.remissionNumber || r.number || r.id);
       const party = String(r.clientName || "Cliente");
       const candDate = normalizeDate(r.date ?? r.createdAt, "");
-      const { score, reasons } = scoreCandidateMatch(
-        { absAmount, isoDate, searchable },
-        { amount: effectiveOutstanding, isoDate: candDate, partyName: party, docNum, isTpvSale }
-      );
+
+      if (isTpvSale || gatewayInfo.isGateway) {
+        batchPool.push({
+          id: r.id,
+          documentNumber: docNum,
+          date: candDate,
+          amount: effectiveOutstanding,
+          clientName: party,
+          isTpvSale,
+        });
+      }
+
+      const scored = scoreDocumentCandidate({
+        txAbsAmount: absAmount,
+        txIsoDate: isoDate,
+        txConcept: concept,
+        txReference: reference,
+        bankAccountName,
+        candAmount: effectiveOutstanding,
+        candIsoDate: candDate,
+        candPartyName: party,
+        candDocNum: docNum,
+        isTpvSale,
+      });
+
+      if (!scored.hasNonDateEvidence) continue;
+      if (gatewayInfo.isGateway && scored.amountDiff > Math.max(1.0, absAmount * 0.08)) continue;
+      if (!includeWeak && !scored.isStrongMatch) continue;
+
+      const reasons = [...scored.reasons];
       if (isTpvSale) {
         reasons.push("Venta TPV tarjeta pendiente de conciliar");
       }
@@ -690,14 +752,16 @@ export async function findReconciliationCandidates(
         paidAmount: paid,
         outstandingAmount: effectiveOutstanding,
         isTpvSale,
-        score,
+        score: scored.score,
+        isStrongMatch: scored.isStrongMatch,
         reasons,
+        mismatchWarnings: scored.mismatchWarnings,
       });
     }
   } else {
     const [inbox, expenses] = await Promise.all([
-      fetchCompanyCollection(db, companyId, "expenses_inbox"),
-      fetchCompanyCollection(db, companyId, "expenses"),
+      fetchCompanyCollection(db, companyId, "expenses_inbox", 0),
+      fetchCompanyCollection(db, companyId, "expenses", 0),
     ]);
     scanned += inbox.length + expenses.length;
 
@@ -712,10 +776,21 @@ export async function findReconciliationCandidates(
       const docNum = String(inv.invoiceNumber || inv.folio || inv.uuid || inv.id);
       const party = String(inv.emisorName || inv.vendorName || "Proveedor");
       const candDate = normalizeDate(inv.date ?? inv.createdAt, "");
-      const { score, reasons } = scoreCandidateMatch(
-        { absAmount, isoDate, searchable },
-        { amount: outstanding, isoDate: candDate, partyName: party, docNum, extraText: String(inv.emisorRfc || "") }
-      );
+      const scored = scoreDocumentCandidate({
+        txAbsAmount: absAmount,
+        txIsoDate: isoDate,
+        txConcept: concept,
+        txReference: reference,
+        bankAccountName,
+        candAmount: outstanding,
+        candIsoDate: candDate,
+        candPartyName: party,
+        candDocNum: docNum,
+        candExtraRfc: String(inv.emisorRfc || ""),
+      });
+
+      if (!scored.hasNonDateEvidence) continue;
+      if (!includeWeak && !scored.isStrongMatch) continue;
 
       docCandidates.push({
         candidateKind: "document",
@@ -728,8 +803,10 @@ export async function findReconciliationCandidates(
         totalAmount: total,
         paidAmount: paid,
         outstandingAmount: outstanding,
-        score,
-        reasons,
+        score: scored.score,
+        isStrongMatch: scored.isStrongMatch,
+        reasons: scored.reasons,
+        mismatchWarnings: scored.mismatchWarnings,
       });
     }
 
@@ -745,10 +822,22 @@ export async function findReconciliationCandidates(
       const docNum = String(exp.documentNumber || exp.id);
       const party = String(exp.vendorName || exp.concept || "Proveedor");
       const candDate = normalizeDate(exp.date ?? exp.createdAt, "");
-      const { score, reasons } = scoreCandidateMatch(
-        { absAmount, isoDate, searchable },
-        { amount: outstanding, isoDate: candDate, partyName: party, docNum }
-      );
+      const scored = scoreDocumentCandidate({
+        txAbsAmount: absAmount,
+        txIsoDate: isoDate,
+        txConcept: concept,
+        txReference: reference,
+        bankAccountName,
+        candAmount: outstanding,
+        candIsoDate: candDate,
+        candPartyName: party,
+        candDocNum: docNum,
+      });
+
+      if (!scored.hasNonDateEvidence) continue;
+      if (!includeWeak && !scored.isStrongMatch) continue;
+
+      const reasons = [...scored.reasons];
       if (isRecurring) {
         reasons.push("Plantilla de gasto recurrente");
       }
@@ -765,21 +854,29 @@ export async function findReconciliationCandidates(
         paidAmount: paid,
         outstandingAmount: outstanding,
         isRecurring,
-        score,
+        score: scored.score,
+        isStrongMatch: scored.isStrongMatch,
         reasons,
+        mismatchWarnings: scored.mismatchWarnings,
       });
     }
   }
 
-  // Transfer candidates in other bank accounts (opposite sign, close amount & date)
+  // Transfer candidates in other bank accounts (opposite sign, exact cent amount & <= 7 days)
   const transferCandidates: CandidateMatchItem[] = [];
   const otherAccounts = bankAccounts.filter((a) => a.id !== input.bankAccountId);
   const otherTxLists = await Promise.all(
     otherAccounts.map(async (acc) => ({
       acc,
-      txs: await fetchBankAccountTransactions(db, companyId, acc.id),
+      txs: await fetchBankAccountTransactions(db, companyId, acc.id, 0),
     }))
   );
+
+  const searchable = cleanText(`${concept} ${reference}`);
+  const batchSuggestion =
+    !isCharge && absAmount > 0
+      ? findGatewayOrTpvBatchMatch(absAmount, isoDate, batchPool, { isGateway: gatewayInfo.isGateway })
+      : null;
 
   for (const { acc, txs } of otherTxLists) {
     scanned += txs.length;
@@ -828,7 +925,9 @@ export async function findReconciliationCandidates(
         targetBankAccountId: acc.id,
         targetBankAccountName: accName,
         score: Math.min(100, score),
+        isStrongMatch: true,
         reasons,
+        mismatchWarnings: [],
       });
     }
   }
@@ -849,7 +948,7 @@ export async function findReconciliationCandidates(
       transaction: {
         id: txRaw.id,
         bankAccountId: input.bankAccountId,
-        bankAccountName: resolveAccountName(bankAcc),
+        bankAccountName,
         date: isoDate,
         dateDisplay: formatDateDDMMYY(txRaw.date ?? txRaw.createdAt),
         concept,
@@ -858,9 +957,12 @@ export async function findReconciliationCandidates(
         absAmount,
         direction: isCharge ? "expense" : "income",
         reconciled: txRaw.reconciled === true,
+        settlementType: gatewayInfo.isGateway ? "gateway_batch" : "standard",
+        gatewayName: gatewayInfo.gatewayName,
       },
       documentCandidates: docCandidates.slice(0, limit),
       transferCandidates: transferCandidates.slice(0, 10),
+      batchSuggestion,
       ...(includeCatalogs
         ? {
             catalogs: {
@@ -886,7 +988,8 @@ export async function findReconciliationCandidates(
           }
         : {}),
     },
-    scanned
+    scanned,
+    warnings
   );
 }
 
@@ -1251,7 +1354,7 @@ export async function reconcileBankTransaction(
           });
           createdJournalEntryIds.push(jeId);
 
-          await adjustDocNumericField(companyRef.collection("accounts").doc(selectedAccount.id), "balance", -subtotal);
+          await adjustDocNumericField(companyRef.collection("accounts").doc(selectedAccount.id), "balance", subtotal);
           await adjustDocNumericField(companyRef.collection("accounts").doc(bankAccountingAccount.id), "balance", -txAbs);
           await adjustDocNumericField(bankAccRef, "balance", -txAbs);
           if (vatAmt > 0 && vatAccount) {
@@ -1418,7 +1521,9 @@ export async function reconcileBankTransaction(
 
     const bankAccountingAccount = findBankAccountingAccount(physicalBankAccount, accountingAccountsAll);
     const vatRate =
-      input.vatRate !== undefined ? input.vatRate : toNumber(docData.vatRate, 0.16);
+      input.vatRate !== undefined
+        ? input.vatRate
+        : computeRealCfdiVatSplit(docData, Math.max(1, toNumber(docData.total ?? docData.amount, 100))).effectiveVatRate;
     const vatAccount = findVatInputAccount(accountingAccountsAll);
     const expDate = input.expenseDate || normalizeDate(docData.date, "") || getTxIsoDate(txs[0]) || getMexicoTodayISO();
     const locationName = String(selectedLoc.name || selectedLoc.Name || "");
@@ -1636,8 +1741,15 @@ export async function reconcileBankTransaction(
       createdOutflowIds.push(outflowId);
 
       if (bankAccountingAccount) {
-        const subtotal = vatRate > 0 ? roundMoney(txAbs / (1 + vatRate)) : txAbs;
-        const vatAmt = vatRate > 0 ? roundMoney(txAbs - subtotal) : 0;
+        const split =
+          input.vatRate !== undefined
+            ? {
+                subtotal: vatRate > 0 ? roundMoney(txAbs / (1 + vatRate)) : txAbs,
+                vatAmount: vatRate > 0 ? roundMoney(txAbs - roundMoney(txAbs / (1 + vatRate))) : 0,
+              }
+            : computeRealCfdiVatSplit(docData, txAbs);
+        const subtotal = split.subtotal;
+        const vatAmt = split.vatAmount;
         const entries: Record<string, unknown>[] = [
           {
             accountId: selectedAccount.id,

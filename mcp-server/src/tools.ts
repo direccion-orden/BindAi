@@ -909,7 +909,7 @@ export function createEodcMcpServer(db: Firestore, options: McpServerOptions = {
     {
       title: "Buscar Candidatos de Conciliación Bancaria",
       description:
-        "Dado un movimiento bancario (bankAccountId + transactionId), busca y rankea facturas/remisiones por cobrar (o liquidaciones TPV), gastos/CFDIs por pagar y posibles traspasos contraparte en otras cuentas, además de catálogos contables (cuentas, sucursales y proveedores).",
+        "Dado un movimiento bancario (bankAccountId + transactionId), busca y rankea facturas/remisiones por cobrar (o liquidaciones de pasarela/TPV por lote), gastos/CFDIs por pagar y posibles traspasos contraparte en otras cuentas, además de catálogos contables (cuentas, sucursales y proveedores).",
       inputSchema: {
         bankAccountId: z.string().min(1).describe("ID de la cuenta bancaria."),
         transactionId: z.string().min(1).describe("ID del movimiento bancario."),
@@ -924,6 +924,10 @@ export function createEodcMcpServer(db: Firestore, options: McpServerOptions = {
           .boolean()
           .optional()
           .describe("Incluye cuentas contables, sucursales y proveedores (defecto true)."),
+        includeWeakCandidates: z
+          .boolean()
+          .optional()
+          .describe("Si true, incluye coincidencias débiles sin contraparte ni folio o con fecha lejana (defecto false)."),
       },
       annotations: READ_ONLY_ANNOTATIONS,
     },

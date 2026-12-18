@@ -3,6 +3,7 @@ import { Firestore } from "firebase/firestore";
 import { GoogleGenerativeAI } from "@google/generative-ai";
 import { isCreditAccount, findBankAccountingAccount } from "@/types/bank";
 import { parseCfdiItems } from "@/lib/cfdi/parseInvoiceItems";
+import { normalizeDate } from "@/lib/services/bankTransactionMatcher";
 import {
   loadClassificationMemory,
   classifyExpenseItemsBatch,
@@ -10,6 +11,14 @@ import {
   ClassificationMemory
 } from "@/lib/services/expenseClassificationService";
 import { buildRepetitiveChargeGroups } from "@/lib/services/repetitiveChargeGrouping";
+import {
+  computeRealCfdiVatSplit,
+  detectBankInstitution,
+  detectGatewaySettlement,
+  findGatewayOrTpvBatchMatch,
+  scoreDocumentCandidate,
+  type BatchCandidateDoc,
+} from "@/lib/services/reconciliationMatchingCore";
 export { findBankAccountingAccount };
 
 export interface ReconcileResult {
@@ -26,20 +35,8 @@ export interface ReconcileControlSignal {
   onProgress?: (current: number, total: number, message: string) => void;
 }
 
-function normalizeDateToISO(dateStr: string): string {
-  if (!dateStr) return "";
-  if (dateStr.includes('/')) {
-    const parts = dateStr.split('/');
-    if (parts.length === 3) {
-      const [p1, p2, p3] = parts;
-      if (p3.length === 4) {
-        return `${p3}-${p2.padStart(2, '0')}-${p1.padStart(2, '0')}`;
-      } else if (p1.length === 4) {
-        return `${p1}-${p2.padStart(2, '0')}-${p3.padStart(2, '0')}`;
-      }
-    }
-  }
-  return dateStr.split('T')[0];
+function normalizeDateToISO(dateStr: unknown): string {
+  return normalizeDate(dateStr, "");
 }
 
 /**
@@ -138,6 +135,9 @@ export async function runClientAiReconciliation(
           invoiceNumber: data.invoiceNumber || data.folio,
           date: data.date,
           total: data.total || data.amount || 0,
+          subtotal: data.subtotal,
+          tax: data.tax ?? data.iva ?? data.vatAmount,
+          vatRate: data.vatRate,
           emitterName: data.emisorName || data.vendorName || data.issuerName,
           emitterRfc: data.emisorRfc || data.vendorRfc || data.issuerRfc,
           concept: data.concept || (data.conceptos ? JSON.stringify(data.conceptos) : ""),
@@ -157,6 +157,9 @@ export async function runClientAiReconciliation(
             invoiceNumber: data.invoiceNumber || data.folio,
             date: data.date,
             total: data.total || data.amount || 0,
+            subtotal: data.subtotal,
+            tax: data.tax ?? data.iva ?? data.vatAmount,
+            vatRate: data.vatRate,
             emitterName: data.emisorName || data.vendorName || data.issuerName,
             emitterRfc: data.emisorRfc || data.vendorRfc || data.issuerRfc,
             concept: data.concept || (data.conceptos ? JSON.stringify(data.conceptos) : ""),
@@ -399,23 +402,6 @@ export async function runClientAiReconciliation(
     }
 
     const reconciledTransferTxIds = new Set<string>();
-
-    // Helper para detectar la institución bancaria a partir del nombre de la cuenta o del concepto
-    const detectBankInstitution = (nameOrConcept: string): string | null => {
-      const t = (nameOrConcept || "").toLowerCase();
-      if (t.includes("banregio")) return "banregio";
-      if (t.includes("bbva") || t.includes("bancomer")) return "bbva";
-      if (t.includes("bajio") || t.includes("del bajio") || t.includes("banbajio")) return "bajio";
-      if (t.includes("santander")) return "santander";
-      if (t.includes("banorte")) return "banorte";
-      if (t.includes("citibanamex") || t.includes("banamex")) return "citibanamex";
-      if (t.includes("inbursa")) return "inbursa";
-      if (t.includes("scotiabank")) return "scotiabank";
-      if (t.includes("compartamos")) return "compartamos";
-      if (t.includes("hsbc")) return "hsbc";
-      if (t.includes("azteca")) return "azteca";
-      return null;
-    };
 
     // Helper para verificar si un egreso de cuenta de cheques/débito tiene evidencia inequívoca de pago a tarjeta de crédito
     const hasExplicitCardPaymentEvidence = (debitText: string, creditAccountName: string): boolean => {
@@ -831,7 +817,7 @@ export async function runClientAiReconciliation(
               item.tx.reconcileType === "transfer" ||
               item.tx.matchedAccountId === bankAccountId;
 
-            if (isCardPayment || (diffDays <= 3)) {
+            if (isCardPayment) {
               pastCandidates.push({ item, diffDays });
             }
           }
@@ -1050,7 +1036,7 @@ export async function runClientAiReconciliation(
             inConcept.includes("cancelacion") ||
             inConcept.includes("cancelación");
 
-          if (isRefundConcept || inAbs > 0) {
+          if (isRefundConcept) {
             reconciledTransferTxIds.add(inTx.id);
 
             control?.onProgress?.(
@@ -1137,6 +1123,267 @@ export async function runClientAiReconciliation(
               });
             } catch (err) {
               console.error(`Error procesando devolución autónoma a tarjeta ${inTx.id}:`, err);
+            }
+          }
+        }
+      }
+    }
+
+    // 4.7 Conciliación Determinista de Abonos / Ingresos (Facturas por cobrar, Remisiones y Lotes TPV exactos)
+    if (!isCredit) {
+      const pendingInflows = allCurrentPendingTxs.filter(t => !reconciledTransferTxIds.has(t.id) && t.amount > 0);
+      if (pendingInflows.length > 0) {
+        control?.onProgress?.(0, pendingInflows.length, "Buscando coincidencias deterministas de abonos (facturas, remisiones y lotes TPV)...");
+        const isCardMethod = (m: any) => {
+          if (!m || typeof m !== "string") return false;
+          const clean = m.toLowerCase().replace(/[\u200B-\u200D\uFEFF]/g, "").trim();
+          return (
+            clean.includes("tarjeta") || clean.includes("debito") || clean.includes("débito") ||
+            clean.includes("credito") || clean.includes("crédito") || clean.includes("terminal") ||
+            clean.includes("amex") || clean.includes("american express") || clean.includes("tpv")
+          );
+        };
+
+        const unpaidSalesCandidates: Array<{
+          id: string;
+          collection: "facturas" | "remisiones";
+          docNum: string;
+          clientId: string | null;
+          clientName: string;
+          clientRfc: string;
+          date: string;
+          total: number;
+          paidAmount: number;
+          outstanding: number;
+          isTpvSale: boolean;
+          orderId: string | null;
+        }> = [];
+
+        try {
+          const [facSnap, remSnap] = await Promise.all([
+            getDocs(collection(db, "companies", companyId, "facturas")),
+            getDocs(collection(db, "companies", companyId, "remisiones")),
+          ]);
+
+          facSnap.forEach(d => {
+            const f = d.data() as any;
+            const st = String(f.status || "").trim().toLowerCase();
+            if (st === "cancelada" || st === "cancelado" || st === "cobrada" || st === "pagada") return;
+            const total = Number(f.totalAmount ?? f.total ?? 0);
+            const paid = Number(f.paidAmount ?? 0);
+            const outstanding = Math.round((total - paid) * 100) / 100;
+            if (outstanding < 0.01) return;
+            unpaidSalesCandidates.push({
+              id: d.id,
+              collection: "facturas",
+              docNum: String(f.invoiceNumber || f.folio || d.id),
+              clientId: f.clientId || null,
+              clientName: String(f.clientName || f.receptorName || "Cliente"),
+              clientRfc: String(f.clientRfc || f.rfc || ""),
+              date: normalizeDateToISO(f.date || f.createdAt || ""),
+              total,
+              paidAmount: paid,
+              outstanding,
+              isTpvSale: false,
+              orderId: f.orderId || null,
+            });
+          });
+
+          remSnap.forEach(d => {
+            const r = d.data() as any;
+            const st = String(r.status || "").trim().toLowerCase();
+            if (st === "cancelada" || st === "cancelado" || r.bankReconciled === true) return;
+            const total = Number(r.totalAmount ?? r.total ?? 0);
+            const paid = Number(r.paidAmount ?? 0);
+            const outstanding = Math.round((total - paid) * 100) / 100;
+            const isUnpaidCredit = st !== "facturada" && st !== "pagada" && outstanding >= 0.01;
+            const rPays = Array.isArray(r.payments) ? r.payments : [];
+            const cardPays = rPays.filter((p: any) => isCardMethod(p?.method));
+            const hasCard = cardPays.length > 0 || isCardMethod(r.paymentMethod);
+            if (!isUnpaidCredit && !hasCard) return;
+            const isTpvSale = !isUnpaidCredit && hasCard;
+            const cardTotal = cardPays.reduce((s: number, p: any) => s + Number(p?.amount || 0), 0);
+            const effectiveOut = isTpvSale ? Math.round((cardTotal > 0 ? cardTotal : total) * 100) / 100 : outstanding;
+            if (effectiveOut < 0.01) return;
+            unpaidSalesCandidates.push({
+              id: d.id,
+              collection: "remisiones",
+              docNum: String(r.remissionNumber || r.number || d.id),
+              clientId: r.clientId || null,
+              clientName: String(r.clientName || "Cliente"),
+              clientRfc: "",
+              date: normalizeDateToISO(r.date || r.createdAt || ""),
+              total,
+              paidAmount: paid,
+              outstanding: effectiveOut,
+              isTpvSale,
+              orderId: r.orderId || null,
+            });
+          });
+        } catch (salesLoadErr) {
+          console.warn("Error cargando ventas pendientes para abonos:", salesLoadErr);
+        }
+
+        const usedSalesDocIds = new Set<string>();
+        const bankName = String(currentBankAccount.name || currentBankAccount.Name || "");
+
+        for (const inTx of pendingInflows) {
+          if (control?.isCancelled()) break;
+          const inAbs = Math.round(Math.abs(Number(inTx.amount) || 0) * 100) / 100;
+          const inIso = normalizeDateToISO(inTx.date || inTx.createdAt || "");
+          const gateway = detectGatewaySettlement(inTx.concept, inTx.reference);
+
+          let matchedBatchDocs: typeof unpaidSalesCandidates = [];
+          let isTpvBatch = false;
+          let matchNote = "";
+
+          const availableSales = unpaidSalesCandidates.filter(c => !usedSalesDocIds.has(c.id));
+
+          if (gateway.isGateway) {
+            const batchPool: BatchCandidateDoc[] = availableSales
+              .filter(c => c.isTpvSale || c.collection === "remisiones")
+              .map(c => ({
+                id: c.id,
+                documentNumber: c.docNum,
+                date: c.date,
+                amount: c.outstanding,
+                clientName: c.clientName,
+                isTpvSale: c.isTpvSale,
+              }));
+            const batch = findGatewayOrTpvBatchMatch(inAbs, inIso, batchPool, { isGateway: true });
+            if (batch && (batch.matchType === "exact_single" || batch.matchType === "exact_combo")) {
+              matchedBatchDocs = availableSales.filter(c => batch.documentIds.includes(c.id));
+              isTpvBatch = matchedBatchDocs.length > 1 || matchedBatchDocs.some(d => d.isTpvSale);
+              matchNote = `Liquidación ${gateway.gatewayName} exacta (${matchedBatchDocs.map(d => d.docNum).join(", ")})`;
+            } else if (batch && batch.matchType === "gateway_net_window") {
+              await updateDoc(doc(db, "companies", companyId, "bankAccounts", bankAccountId, "transactions", inTx.id), {
+                aiSuggestedAction: "GATEWAY_BATCH_REVIEW",
+                aiReasoning: `Posible liquidación neta de ${gateway.gatewayName} ($${inAbs.toFixed(2)}) vs lote bruto $${batch.grossTotal.toFixed(2)} (dif. ~$${batch.difference.toFixed(2)} / ${batch.estimatedFeePct}% comisión): ${batch.documentNumbers.slice(0, 8).join(", ")}.`,
+                requiresHumanReview: true,
+              });
+              details.push({ txId: inTx.id, action: "GATEWAY_BATCH_REVIEW", reasoning: `Sugerencia lote ${gateway.gatewayName} pendiente de validación.` });
+              continue;
+            }
+          } else {
+            const exactSalesMatches = availableSales
+              .map(c => ({
+                cand: c,
+                scored: scoreDocumentCandidate({
+                  txAbsAmount: inAbs,
+                  txIsoDate: inIso,
+                  txConcept: String(inTx.concept || ""),
+                  txReference: String(inTx.reference || ""),
+                  bankAccountName: bankName,
+                  candAmount: c.outstanding,
+                  candIsoDate: c.date,
+                  candPartyName: c.clientName,
+                  candDocNum: c.docNum,
+                  candExtraRfc: c.clientRfc,
+                  isTpvSale: c.isTpvSale,
+                }),
+              }))
+              .filter(
+                ({ scored }) =>
+                  scored.amountDiff < 0.01 &&
+                  !scored.hasBankConflict &&
+                  (scored.daysDiff === null || scored.daysDiff <= 60)
+              )
+              .sort((a, b) => b.scored.score - a.scored.score);
+
+            if (exactSalesMatches.length === 1 && exactSalesMatches[0].scored.isStrongMatch) {
+              matchedBatchDocs = [exactSalesMatches[0].cand];
+              isTpvBatch = matchedBatchDocs[0].isTpvSale;
+              matchNote = `Conciliación determinista de abono ($${inAbs.toFixed(2)}): ${matchedBatchDocs[0].collection} ${matchedBatchDocs[0].docNum} (${exactSalesMatches[0].scored.reasons.join(", ")})`;
+            } else if (exactSalesMatches.length > 1) {
+              const strongIdentity = exactSalesMatches.filter(m => m.scored.score >= 80);
+              if (strongIdentity.length === 1) {
+                matchedBatchDocs = [strongIdentity[0].cand];
+                isTpvBatch = matchedBatchDocs[0].isTpvSale;
+                matchNote = `Conciliación determinista exacta de abono (${matchedBatchDocs[0].docNum}) por folio/cliente.`;
+              }
+            }
+          }
+
+          if (matchedBatchDocs.length > 0) {
+            reconciledTransferTxIds.add(inTx.id);
+            matchedBatchDocs.forEach(d => usedSalesDocIds.add(d.id));
+            const firstDoc = matchedBatchDocs[0];
+            const matchedIds = matchedBatchDocs.map(d => d.id);
+            const matchedNums = matchedBatchDocs.map(d => d.docNum);
+            const nowIso = new Date().toISOString();
+
+            try {
+              for (const docItem of matchedBatchDocs) {
+                if (docItem.collection === "remisiones" && docItem.isTpvSale) {
+                  await updateDoc(doc(db, "companies", companyId, "remisiones", docItem.id), {
+                    bankReconciled: true,
+                    reconciledBankTxId: inTx.id,
+                    reconciledBankAccountId: bankAccountId,
+                    reconciledAt: nowIso,
+                  });
+                } else {
+                  const applyAmt = matchedBatchDocs.length === 1 ? Math.min(inAbs, docItem.outstanding) : docItem.outstanding;
+                  const paymentId = crypto.randomUUID();
+                  const payPayload: Record<string, any> = {
+                    amount: applyAmt,
+                    date: inIso || nowIso.split("T")[0],
+                    method: "Transferencia",
+                    reference: inTx.reference || "CONCILIACION_IA",
+                    documentId: docItem.id,
+                    documentType: docItem.collection === "remisiones" ? "remision" : "factura",
+                    documentNumber: docItem.docNum,
+                    clientId: docItem.clientId,
+                    clientName: docItem.clientName,
+                    bankAccountId,
+                    createdAt: nowIso,
+                    createdBy: userEmail || "Agente IA (Abono)",
+                  };
+                  if (docItem.collection === "remisiones" && docItem.orderId) {
+                    payPayload.orderId = docItem.orderId;
+                  }
+                  await setDoc(doc(db, "companies", companyId, "payments", paymentId), payPayload);
+
+                  const newPaid = Math.round((docItem.paidAmount + applyAmt) * 100) / 100;
+                  const docUpdates: Record<string, any> = { paidAmount: increment(applyAmt) };
+                  if (newPaid >= docItem.total - 0.01) {
+                    docUpdates.status = docItem.collection === "remisiones" ? "pagada" : "cobrada";
+                  }
+                  await updateDoc(doc(db, "companies", companyId, docItem.collection, docItem.id), docUpdates);
+
+                  if (docItem.collection === "remisiones" && docItem.orderId) {
+                    const oRef = doc(db, "companies", companyId, "pedidos", docItem.orderId);
+                    const oSnap = await getDoc(oRef);
+                    if (oSnap.exists()) {
+                      const oData = oSnap.data();
+                      const oPaid = Number(oData.paidAmount || 0) + applyAmt;
+                      const oUpdates: Record<string, any> = { paidAmount: increment(applyAmt), updatedAt: nowIso };
+                      if (oPaid >= Number(oData.totalAmount || 0) - 0.01) oUpdates.status = "pagado";
+                      await updateDoc(oRef, oUpdates);
+                    }
+                  }
+                }
+              }
+
+              await updateDoc(doc(db, "companies", companyId, "bankAccounts", bankAccountId), {
+                balance: increment(inAbs),
+              });
+              await updateDoc(doc(db, "companies", companyId, "bankAccounts", bankAccountId, "transactions", inTx.id), {
+                reconciled: true,
+                matchedAt: nowIso,
+                reconcileType: isTpvBatch ? "tpv_batch" : "match",
+                matchedDocumentId: firstDoc.id,
+                matchedDocumentIds: matchedIds,
+                matchedDocumentNumbers: matchedNums,
+                matchedDocumentType: firstDoc.collection === "remisiones" ? "remision" : "factura",
+                reconcileNotes: isTpvBatch ? `Liquidación TPV IA (${matchedIds.length} docs)` : undefined,
+                reconciledBy: "AI_AGENT (Determinista Abono)",
+                aiMatchReason: matchNote,
+              });
+
+              processedCount++;
+              details.push({ txId: inTx.id, action: "MATCH_INFLOW", documentNumber: matchedNums.join(", "), reasoning: matchNote });
+            } catch (inflowErr) {
+              console.error(`Error conciliando abono ${inTx.id}:`, inflowErr);
             }
           }
         }
@@ -1546,31 +1793,47 @@ export async function runClientAiReconciliation(
       // ─────────────────────────────────────────────────────────────
       // ETAPA 1: MATCH DETERMINISTA GRATUITO ($0.00 MXN en IA)
       // ─────────────────────────────────────────────────────────────
-      const exactAmountCandidates = candidates.filter(c => Math.abs((c.total || 0) - txAbsAmount) < 0.05);
+      const bankNameForScore = String(currentBankAccount.name || currentBankAccount.Name || "");
+      const scoredExactCands = candidates
+        .map(c => ({
+          cand: c,
+          scored: scoreDocumentCandidate({
+            txAbsAmount,
+            txIsoDate: normalizeDateToISO(txDate),
+            txConcept: String(tx.concept || ""),
+            txReference: String(tx.reference || ""),
+            bankAccountName: bankNameForScore,
+            candAmount: Number(c.total) || 0,
+            candIsoDate: normalizeDateToISO(c.date || ""),
+            candPartyName: String(c.emitterName || c.vendorName || ""),
+            candDocNum: String(c.invoiceNumber || c.documentNumber || c.id || ""),
+            candExtraRfc: String(c.emitterRfc || c.vendorRfc || ""),
+          }),
+        }))
+        .filter(
+          ({ scored }) =>
+            scored.amountDiff < 0.05 &&
+            !scored.hasBankConflict &&
+            (scored.daysDiff === null || scored.daysDiff <= 45)
+        )
+        .sort((a, b) => b.scored.score - a.scored.score);
 
-      if (exactAmountCandidates.length === 1) {
-        // Coincidencia de monto exacto único
-        const singleCand = exactAmountCandidates[0];
+      if (scoredExactCands.length === 1 && scoredExactCands[0].scored.isStrongMatch) {
+        const single = scoredExactCands[0];
         evalData = {
           confidenceScore: 0.98,
           recommendedAction: "MATCH_INVOICE",
-          matchedDocId: singleCand.id,
-          reasoning: `Conciliación determinista directa ($0.00 IA): Monto exacto ($${txAbsAmount.toFixed(2)}) con comprobante ${singleCand.invoiceNumber || singleCand.documentNumber || singleCand.id}`
+          matchedDocId: single.cand.id,
+          reasoning: `Conciliación determinista directa ($0.00 IA): Monto $${txAbsAmount.toFixed(2)} con comprobante ${single.cand.invoiceNumber || single.cand.documentNumber || single.cand.id} (${single.scored.reasons.join(", ")})`
         };
-      } else if (exactAmountCandidates.length > 1) {
-        // Múltiples coinciden en monto exacto: intentar desambiguar por nombre o RFC de proveedor
-        const nameOrRfcMatched = exactAmountCandidates.find(c => {
-          const vendorName = (c.emitterName || c.vendorName || "").toLowerCase();
-          const vendorRfc = (c.emitterRfc || c.vendorRfc || "").toLowerCase();
-          return (vendorName && conceptLower.includes(vendorName)) || (vendorRfc && conceptLower.includes(vendorRfc));
-        });
-
-        if (nameOrRfcMatched) {
+      } else if (scoredExactCands.length > 1) {
+        const clearWinner = scoredExactCands.filter(m => m.scored.score >= 80 && m.scored.isStrongMatch);
+        if (clearWinner.length === 1) {
           evalData = {
             confidenceScore: 0.99,
             recommendedAction: "MATCH_INVOICE",
-            matchedDocId: nameOrRfcMatched.id,
-            reasoning: `Conciliación determinista exacta ($0.00 IA): Coincidencia por Monto ($${txAbsAmount.toFixed(2)}) y Proveedor/RFC (${nameOrRfcMatched.emitterName || nameOrRfcMatched.vendorName})`
+            matchedDocId: clearWinner[0].cand.id,
+            reasoning: `Conciliación determinista exacta ($0.00 IA): Coincidencia por Monto ($${txAbsAmount.toFixed(2)}) y Proveedor/RFC (${clearWinner[0].cand.emitterName || clearWinner[0].cand.vendorName})`
           };
         }
       }
@@ -1799,10 +2062,11 @@ Formato JSON estricto:
               createdBy: "Agente IA"
             });
 
-            // Póliza Contable desagregada por partidas y centros de costos
+            // Póliza Contable desagregada por partidas y centros de costos (usando IVA real del CFDI)
             const journalId = crypto.randomUUID();
-            const vatAmount = txAbsAmount - (txAbsAmount / 1.16);
-            const subtotal = txAbsAmount - vatAmount;
+            const vatSplit = computeRealCfdiVatSplit(matchedCand || {}, txAbsAmount);
+            const vatAmount = vatSplit.vatAmount;
+            const subtotal = vatSplit.subtotal;
 
             const itemEntries: any[] = [];
             const groupMap = new Map<string, { accountId?: string; accountCode: string; accountName: string; costCenterId?: string | null; debit: number }>();
@@ -1812,7 +2076,7 @@ Formato JSON estricto:
               const name = it.accountName || "Gastos Generales";
               const ccId = it.costCenterId || null;
               const key = `${code}_${ccId || ""}`;
-              const itSubtotal = (it.amount || 0) / 1.16;
+              const itSubtotal = (it.amount || 0) / (1 + vatSplit.effectiveVatRate);
               if (!groupMap.has(key)) {
                 groupMap.set(key, {
                   accountId: it.accountId || undefined,
@@ -1846,7 +2110,9 @@ Formato JSON estricto:
               });
             }
 
-            itemEntries.push({ accountCode: "118.01", accountName: "IVA Acreditable Pagado", debit: vatAmount, credit: 0 });
+            if (vatAmount > 0) {
+              itemEntries.push({ accountCode: "118.01", accountName: "IVA Acreditable Pagado", debit: vatAmount, credit: 0 });
+            }
             itemEntries.push({ accountCode: bankAccountInfo.code, accountName: bankAccountInfo.name, debit: 0, credit: txAbsAmount });
 
             await setDoc(doc(db, "companies", companyId, "journal_entries", journalId), {
@@ -1858,6 +2124,12 @@ Formato JSON estricto:
               entries: itemEntries,
               createdAt: new Date().toISOString()
             });
+
+            // Retirar el CFDI ya conciliado para evitar doble conciliación con otro cargo
+            const matchedCandIdx = candidates.findIndex(c => c.id === evalData.matchedDocId);
+            if (matchedCandIdx >= 0) {
+              candidates.splice(matchedCandIdx, 1);
+            }
 
             // Actualizar transacción bancaria
             await updateDoc(doc(db, "companies", companyId, "bankAccounts", bankAccountId, "transactions", tx.id), {

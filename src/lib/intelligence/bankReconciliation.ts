@@ -4,10 +4,13 @@ import { findBankAccountingAccount, isCreditAccount } from "../../types/bank";
 import { parseCfdiItems } from "../cfdi/parseInvoiceItems";
 import { cleanText, formatDateDDMMYY, normalizeDate } from "../services/bankTransactionMatcher";
 import {
+  applyTransferAmbiguityGuards,
   computeRealCfdiVatSplit,
   detectGatewaySettlement,
   findGatewayOrTpvBatchMatch,
   scoreDocumentCandidate,
+  scoreTransferCandidate,
+  shouldSurfaceDocumentCandidate,
   type BatchCandidateDoc,
   type GatewayBatchSuggestion,
 } from "../services/reconciliationMatchingCore";
@@ -664,8 +667,7 @@ export async function findReconciliationCandidates(
         candExtraRfc: String(f.clientRfc || f.rfc || ""),
       });
 
-      if (!scored.hasNonDateEvidence) continue;
-      if (!includeWeak && !scored.isStrongMatch) continue;
+      if (!shouldSurfaceDocumentCandidate(scored, absAmount, includeWeak)) continue;
 
       docCandidates.push({
         candidateKind: "document",
@@ -692,22 +694,29 @@ export async function findReconciliationCandidates(
       const paid = roundMoney(toNumber(r.paidAmount, 0));
       const outstanding = roundMoney(total - paid);
 
-      const isUnpaidCredit = st !== "facturada" && st !== "pagada" && outstanding >= 0.01;
+      const docNum = String(r.remissionNumber || r.number || r.id);
+      const isEcommerceRem =
+        /^ECOM-/i.test(docNum) ||
+        /shopify|ecommerce|web|tienda/i.test(String(r.channel || r.origin || r.source || ""));
+      const isUnpaidCredit = !isEcommerceRem && st !== "facturada" && st !== "pagada" && outstanding >= 0.01;
       const paymentsArr = Array.isArray(r.payments) ? r.payments : [];
       const cardPayments = paymentsArr.filter((p: any) => isCardPaymentMethod(p?.method));
       const hasCardPayment = cardPayments.length > 0 || isCardPaymentMethod(r.paymentMethod);
 
-      if (!isUnpaidCredit && !hasCardPayment) continue;
-      const isTpvSale = !isUnpaidCredit && hasCardPayment;
+      if (!isUnpaidCredit && !hasCardPayment && !(gatewayInfo.isGateway && isEcommerceRem)) continue;
+      const isTpvSale = !isUnpaidCredit && !isEcommerceRem && hasCardPayment;
       const cardTotal = cardPayments.reduce((s: number, p: any) => s + toNumber(p?.amount, 0), 0);
-      const effectiveOutstanding = isTpvSale ? roundMoney(cardTotal > 0 ? cardTotal : total) : outstanding;
+      const effectiveOutstanding = isEcommerceRem
+        ? roundMoney(total)
+        : isTpvSale
+        ? roundMoney(cardTotal > 0 ? cardTotal : total)
+        : outstanding;
       if (effectiveOutstanding < 0.01) continue;
 
-      const docNum = String(r.remissionNumber || r.number || r.id);
       const party = String(r.clientName || "Cliente");
       const candDate = normalizeDate(r.date ?? r.createdAt, "");
 
-      if (isTpvSale || gatewayInfo.isGateway) {
+      if (isTpvSale || (gatewayInfo.isGateway && (isEcommerceRem || isUnpaidCredit))) {
         batchPool.push({
           id: r.id,
           documentNumber: docNum,
@@ -715,7 +724,13 @@ export async function findReconciliationCandidates(
           amount: effectiveOutstanding,
           clientName: party,
           isTpvSale,
+          channelHint: isEcommerceRem ? "ecommerce" : undefined,
         });
+      }
+
+      if (isEcommerceRem && !isUnpaidCredit) {
+        // Paid Shopify / online orders reconcile via gateway batch payout, not single-client unpaid AR
+        continue;
       }
 
       const scored = scoreDocumentCandidate({
@@ -731,9 +746,8 @@ export async function findReconciliationCandidates(
         isTpvSale,
       });
 
-      if (!scored.hasNonDateEvidence) continue;
       if (gatewayInfo.isGateway && scored.amountDiff > Math.max(1.0, absAmount * 0.08)) continue;
-      if (!includeWeak && !scored.isStrongMatch) continue;
+      if (!shouldSurfaceDocumentCandidate(scored, absAmount, includeWeak, isTpvSale)) continue;
 
       const reasons = [...scored.reasons];
       if (isTpvSale) {
@@ -789,8 +803,7 @@ export async function findReconciliationCandidates(
         candExtraRfc: String(inv.emisorRfc || ""),
       });
 
-      if (!scored.hasNonDateEvidence) continue;
-      if (!includeWeak && !scored.isStrongMatch) continue;
+      if (!shouldSurfaceDocumentCandidate(scored, absAmount, includeWeak)) continue;
 
       docCandidates.push({
         candidateKind: "document",
@@ -834,8 +847,7 @@ export async function findReconciliationCandidates(
         candDocNum: docNum,
       });
 
-      if (!scored.hasNonDateEvidence) continue;
-      if (!includeWeak && !scored.isStrongMatch) continue;
+      if (!shouldSurfaceDocumentCandidate(scored, absAmount, includeWeak)) continue;
 
       const reasons = [...scored.reasons];
       if (isRecurring) {
@@ -872,12 +884,12 @@ export async function findReconciliationCandidates(
     }))
   );
 
-  const searchable = cleanText(`${concept} ${reference}`);
   const batchSuggestion =
     !isCharge && absAmount > 0
       ? findGatewayOrTpvBatchMatch(absAmount, isoDate, batchPool, { isGateway: gatewayInfo.isGateway })
       : null;
 
+  const rawTransfers: Array<CandidateMatchItem & { hasSpeiMatch?: boolean }> = [];
   for (const { acc, txs } of otherTxLists) {
     scanned += txs.length;
     const accName = resolveAccountName(acc);
@@ -897,21 +909,23 @@ export async function findReconciliationCandidates(
           : 99;
       if (days > 7) continue;
 
-      const reasons: string[] = ["Monto contraparte exacto"];
-      let score = 65;
-      if (days <= 2) {
-        score += 25;
-        reasons.push(`Fecha cercana (${days} días)`);
-      } else if (days <= 7) {
-        score += 15;
-        reasons.push(`Fecha en ventana (${days} días)`);
-      }
-      if (cleanText(`${other.concept || ""} ${other.reference || ""}`).includes("TRASPASO") || searchable.includes("TRASPASO")) {
-        score += 10;
-        reasons.push("Menciona traspaso");
+      const scoredTransfer = scoreTransferCandidate({
+        sourceBankAccountName: bankAccountName,
+        sourceConcept: concept,
+        sourceReference: reference,
+        sourceAmount: absAmount,
+        targetBankAccountName: accName,
+        targetConcept: String(other.concept || ""),
+        targetReference: String(other.reference || ""),
+        targetAmount: otherAbs,
+        daysDiff: days,
+      });
+
+      if (!includeWeak && (scoredTransfer.hasBankConflict || scoredTransfer.isThirdParty || scoredTransfer.hasSpeiConflict)) {
+        continue;
       }
 
-      transferCandidates.push({
+      rawTransfers.push({
         candidateKind: "transfer",
         collection: "bank_transaction",
         id: other.id,
@@ -924,12 +938,19 @@ export async function findReconciliationCandidates(
         outstandingAmount: otherAbs,
         targetBankAccountId: acc.id,
         targetBankAccountName: accName,
-        score: Math.min(100, score),
-        isStrongMatch: true,
-        reasons,
-        mismatchWarnings: [],
+        score: scoredTransfer.score,
+        isStrongMatch: scoredTransfer.isStrongMatch,
+        hasSpeiMatch: scoredTransfer.hasSpeiMatch,
+        reasons: scoredTransfer.reasons,
+        mismatchWarnings: scoredTransfer.mismatchWarnings,
       });
     }
+  }
+
+  const guardedTransfers = applyTransferAmbiguityGuards(rawTransfers);
+  for (const t of guardedTransfers) {
+    const { hasSpeiMatch: _h, ...cleanItem } = t;
+    transferCandidates.push(cleanItem);
   }
 
   docCandidates.sort((a, b) => b.score - a.score || a.date.localeCompare(b.date));

@@ -100,6 +100,8 @@ function createBankMockFirestore(): {
     expenses: {},
     outflows: {},
     payments: {},
+    anticipos: {},
+    payment_evidences: {},
     journal_entries: {},
   };
 
@@ -425,7 +427,7 @@ describe("Bank Reconciliation MCP Tools", () => {
     assert.equal(recIn.data.createdPaymentIds.length, 1);
     assert.equal(mockData.store.remisiones["rem-1"].status, "pagada");
     assert.equal(mockData.store.remisiones["rem-1"].paidAmount, 2320);
-    assert.equal(mockData.store.pedidos["ped-1"].status, "pagado");
+    assert.equal(mockData.store.pedidos["ped-1"].status, "remisionado");
     assert.equal(mockData.txStore["ba-bbva"]["tx-in-rem"].reconciled, true);
 
     // Idempotent retry returns deduplicated=true without duplicating payments
@@ -502,7 +504,7 @@ describe("Bank Reconciliation MCP Tools", () => {
     assert.equal(unrecIn.data.cancelledPaymentIds.length, 1);
     assert.equal(mockData.store.remisiones["rem-1"].status, "activa");
     assert.equal(mockData.store.remisiones["rem-1"].paidAmount, 0);
-    assert.equal(mockData.store.pedidos["ped-1"].status, "por_surtir");
+    assert.equal(mockData.store.pedidos["ped-1"].status, "remisionado");
     assert.equal(mockData.txStore["ba-bbva"]["tx-in-rem"].reconciled, false);
 
     const unrecTrasp = await callJson("unreconcile_bank_transaction", {
@@ -1045,6 +1047,244 @@ describe("Bank Reconciliation MCP Tools", () => {
     assert.ok(shopRealData.data.batchSuggestion);
     assert.equal(shopRealData.data.batchSuggestion.matchType, "gateway_net_window");
     assert.deepEqual(shopRealData.data.batchSuggestion.documentIds, ["rem-ecom-1", "rem-ecom-2", "rem-ecom-3"]);
+
+    await client.close();
+  });
+
+  it("detects preexisting anticipos/payments/evidences, links applied anticipo without duplicating payment, blocks raw evidence as payment, and preserves statuses on unreconcile", async () => {
+    mockData.store.pedidos["ped-lucy"] = {
+      orderNumber: "PED-03003",
+      clientId: "cli-lucy",
+      clientName: "LUCY SALAZAR",
+      status: "remisionado",
+      totalAmount: 34800,
+      paidAmount: 34800,
+    };
+    mockData.store.remisiones["rem-lucy"] = {
+      remissionNumber: "REM-37214",
+      orderId: "ped-lucy",
+      clientId: "cli-lucy",
+      clientName: "LUCY SALAZAR",
+      status: "pagada",
+      totalAmount: 34800,
+      paidAmount: 34800,
+      date: "2026-11-30",
+    };
+    mockData.store.payment_evidences["ev-lucy"] = {
+      clientId: "cli-lucy",
+      clientName: "LUCY SALAZAR",
+      date: "2026-11-30",
+      amount: 34800,
+      status: "linked",
+      linkedTo: { anticipoId: "ant-lucy", anticipoFolio: 384 },
+    };
+    mockData.store.anticipos["ant-lucy"] = {
+      folio: 384,
+      clientId: "cli-lucy",
+      clientName: "LUCY SALAZAR",
+      amount: 34800,
+      balance: 0,
+      status: "applied",
+      receivedAt: "2026-11-30",
+      bankAccountId: "ba-bbva",
+      paymentEvidenceId: "ev-lucy",
+      applications: [
+        { erpDocumentId: "ped-lucy", erpDocumentNumber: "PED-03003", erpDocumentType: "Order", amount: 34800, appliedAt: "2026-11-30" },
+      ],
+    };
+    mockData.store.payments["pay-lucy"] = {
+      amount: 34800,
+      date: "2026-11-30",
+      method: "Transferencia Electrónica",
+      originalMethod: "Anticipo",
+      reference: "Aplicación de Anticipo ANT-0384",
+      anticipoId: "ant-lucy",
+      documentId: "rem-lucy",
+      documentType: "remision",
+      documentNumber: "REM-37214",
+      orderId: "ped-lucy",
+      clientId: "cli-lucy",
+      clientName: "LUCY SALAZAR",
+      bankAccountId: "ba-bbva",
+    };
+    mockData.txStore["ba-bbva"]["tx-lucy-34800"] = {
+      date: "2026-12-01",
+      concept: "VENTAS CREDITO/144264645 TERMINALES PUNTO DE VENTA",
+      reference: "144264645",
+      amount: 34800,
+      type: "INCOME",
+      reconciled: false,
+    };
+
+    // Pending anticipo + open remission case
+    mockData.store.remisiones["rem-ant-open"] = {
+      remissionNumber: "REM-37300",
+      clientId: "cli-open",
+      clientName: "Cliente Anticipo Pendiente",
+      status: "activa",
+      totalAmount: 5000,
+      paidAmount: 0,
+      date: "2026-12-10",
+    };
+    mockData.store.anticipos["ant-open"] = {
+      folio: 401,
+      clientId: "cli-open",
+      clientName: "Cliente Anticipo Pendiente",
+      amount: 5000,
+      balance: 5000,
+      status: "pending",
+      receivedAt: "2026-12-10",
+      bankAccountId: "ba-bbva",
+      applications: [],
+    };
+    mockData.txStore["ba-bbva"]["tx-ant-open"] = {
+      date: "2026-12-11",
+      concept: "SPEI CLIENTE ANTICIPO PENDIENTE",
+      reference: "ANT-401",
+      amount: 5000,
+      type: "INCOME",
+      reconciled: false,
+    };
+
+    // Available raw payment_evidence (cannot be applied directly as payment; must convert to anticipo first)
+    mockData.store.payment_evidences["ev-avail-only"] = {
+      clientId: "cli-ev",
+      clientName: "Cliente Evidencia Suelta",
+      date: "2026-12-14",
+      amount: 2222,
+      status: "available",
+    };
+    mockData.txStore["ba-bbva"]["tx-ev-only"] = {
+      date: "2026-12-15",
+      concept: "SPEI CLIENTE EVIDENCIA SUELTA",
+      reference: "EV-2222",
+      amount: 2222,
+      type: "INCOME",
+      reconciled: false,
+    };
+
+    const token = await mintOAuthToken(baseUrl);
+    const transport = new StreamableHTTPClientTransport(new URL(`${baseUrl}/mcp`), {
+      requestInit: { headers: { Authorization: `Bearer ${token}` } },
+    });
+    const client = new Client({ name: "preexistence-client", version: "1.0.0" });
+    await client.connect(transport);
+
+    // 1. find_reconciliation_candidates surfaces ANT-0384, pay-lucy, and ev-lucy (informative)
+    const candLucy = await client.callTool({
+      name: "find_reconciliation_candidates",
+      arguments: { bankAccountId: "ba-bbva", transactionId: "tx-lucy-34800", includeCatalogs: false },
+    });
+    const candLucyData = JSON.parse(((candLucy.content as { text?: string }[])[0]?.text || "{}")) as { data: any };
+    const antMatch = candLucyData.data.anticipoCandidates.find((a: any) => a.id === "ant-lucy");
+    assert.ok(antMatch);
+    assert.equal(antMatch.folio, "ANT-0384");
+    assert.equal(antMatch.requiresApplication, false);
+    assert.equal(antMatch.isStrongMatch, true);
+    assert.ok(candLucyData.data.existingPaymentCandidates.some((p: any) => p.id === "pay-lucy"));
+    const evInfo = candLucyData.data.paymentEvidenceCandidates.find((e: any) => e.id === "ev-lucy");
+    assert.ok(evInfo);
+    assert.equal(evInfo.canApplyDirectly, false);
+
+    // 2. Trying to match REM-37214 with mode='match' directly is blocked so revenue is not duplicated
+    const dupBlock = await client.callTool({
+      name: "reconcile_bank_transaction",
+      arguments: {
+        bankAccountId: "ba-bbva",
+        transactionIds: ["tx-lucy-34800"],
+        mode: "match",
+        documentIds: ["rem-lucy"],
+      },
+    });
+    assert.equal(dupBlock.isError, true);
+
+    // 3. Linking ANT-0384 succeeds without creating a duplicate payment or double-paying REM-37214
+    const linkLucy = await client.callTool({
+      name: "reconcile_bank_transaction",
+      arguments: {
+        bankAccountId: "ba-bbva",
+        transactionIds: ["tx-lucy-34800"],
+        mode: "link_anticipo",
+        anticipoId: "ant-lucy",
+        documentIds: ["rem-lucy"],
+      },
+    });
+    assert.notEqual(linkLucy.isError, true);
+    const linkData = JSON.parse(((linkLucy.content as { text?: string }[])[0]?.text || "{}")) as { data: any };
+    assert.equal(linkData.data.createdPaymentIds.length, 0);
+    assert.deepEqual(linkData.data.linkedPaymentIds, ["pay-lucy"]);
+    assert.equal(mockData.store.remisiones["rem-lucy"].paidAmount, 34800);
+    assert.equal(mockData.store.remisiones["rem-lucy"].status, "pagada");
+    assert.equal(mockData.store.remisiones["rem-lucy"].bankReconciled, true);
+    assert.equal(mockData.store.pedidos["ped-lucy"].status, "remisionado");
+    assert.equal(mockData.store.anticipos["ant-lucy"].bankTransactionId, "tx-lucy-34800");
+    assert.equal(mockData.store.payments["pay-lucy"].bankTransactionId, "tx-lucy-34800");
+    assert.equal(mockData.store.payment_evidences["ev-lucy"].bankTransactionId, "tx-lucy-34800");
+
+    // 4. Unreconciling Lucy's bank tx preserves REM-37214 pagada, PED-03003 remisionado, and pay-lucy intact
+    const unrecLucy = await client.callTool({
+      name: "unreconcile_bank_transaction",
+      arguments: { bankAccountId: "ba-bbva", transactionId: "tx-lucy-34800" },
+    });
+    assert.notEqual(unrecLucy.isError, true);
+    assert.equal(mockData.store.remisiones["rem-lucy"].status, "pagada");
+    assert.equal(mockData.store.remisiones["rem-lucy"].paidAmount, 34800);
+    assert.equal(mockData.store.remisiones["rem-lucy"].bankReconciled, false);
+    assert.equal(mockData.store.pedidos["ped-lucy"].status, "remisionado");
+    assert.equal(mockData.store.anticipos["ant-lucy"].bankTransactionId, null);
+    assert.equal(mockData.store.payments["pay-lucy"].status, undefined);
+    assert.equal(mockData.store.payments["pay-lucy"].bankTransactionId, null);
+
+    // 5. Pending anticipo (ANT-0401) applied atomically with remission and reverted cleanly
+    const applyRes = await client.callTool({
+      name: "reconcile_bank_transaction",
+      arguments: {
+        bankAccountId: "ba-bbva",
+        transactionIds: ["tx-ant-open"],
+        mode: "link_anticipo",
+        anticipoId: "ant-open",
+        documentIds: ["rem-ant-open"],
+      },
+    });
+    assert.notEqual(applyRes.isError, true);
+    const applyData = JSON.parse(((applyRes.content as { text?: string }[])[0]?.text || "{}")) as { data: any };
+    assert.equal(applyData.data.createdPaymentIds.length, 1);
+    assert.equal(mockData.store.anticipos["ant-open"].balance, 0);
+    assert.equal(mockData.store.anticipos["ant-open"].status, "applied");
+    assert.equal(mockData.store.remisiones["rem-ant-open"].status, "pagada");
+    assert.equal(mockData.store.remisiones["rem-ant-open"].paidAmount, 5000);
+
+    const unrecOpen = await client.callTool({
+      name: "unreconcile_bank_transaction",
+      arguments: { bankAccountId: "ba-bbva", transactionId: "tx-ant-open" },
+    });
+    assert.notEqual(unrecOpen.isError, true);
+    assert.equal(mockData.store.anticipos["ant-open"].balance, 5000);
+    assert.equal(mockData.store.anticipos["ant-open"].status, "pending");
+    assert.equal(mockData.store.remisiones["rem-ant-open"].status, "activa");
+    assert.equal(mockData.store.remisiones["rem-ant-open"].paidAmount, 0);
+
+    // 6. Available evidence blocks creating a new direct income payment until converted to anticipo
+    const evCandRes = await client.callTool({
+      name: "find_reconciliation_candidates",
+      arguments: { bankAccountId: "ba-bbva", transactionId: "tx-ev-only", includeCatalogs: false },
+    });
+    const evCandData = JSON.parse(((evCandRes.content as { text?: string }[])[0]?.text || "{}")) as { data: any };
+    const evAvail = evCandData.data.paymentEvidenceCandidates.find((e: any) => e.id === "ev-avail-only");
+    assert.ok(evAvail);
+    assert.equal(evAvail.canApplyDirectly, false);
+    assert.match(evAvail.actionHint, /primero debe convertirse en anticipo/i);
+
+    const evDirectBlock = await client.callTool({
+      name: "reconcile_bank_transaction",
+      arguments: {
+        bankAccountId: "ba-bbva",
+        transactionIds: ["tx-ev-only"],
+        mode: "direct",
+        accountingAccountId: "acc-401-1",
+      },
+    });
+    assert.equal(evDirectBlock.isError, true);
 
     await client.close();
   });

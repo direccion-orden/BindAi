@@ -909,7 +909,7 @@ export function createEodcMcpServer(db: Firestore, options: McpServerOptions = {
     {
       title: "Buscar Candidatos de Conciliación Bancaria",
       description:
-        "Dado un movimiento bancario (bankAccountId + transactionId), busca y rankea facturas/remisiones por cobrar (o liquidaciones de pasarela/TPV por lote), gastos/CFDIs por pagar y posibles traspasos contraparte en otras cuentas, además de catálogos contables (cuentas, sucursales y proveedores).",
+        "Dado un movimiento bancario (bankAccountId + transactionId), busca y rankea documentos por cobrar, anticipos preexistentes (aplicados o disponibles), cobros previos sin conciliar en banco, evidencias disponibles (informativas: deben convertirse a anticipo antes de aplicarse), gastos/CFDIs por pagar, liquidaciones de pasarela/TPV por lote y posibles traspasos contraparte.",
       inputSchema: {
         bankAccountId: z.string().min(1).describe("ID de la cuenta bancaria."),
         transactionId: z.string().min(1).describe("ID del movimiento bancario."),
@@ -943,7 +943,7 @@ export function createEodcMcpServer(db: Firestore, options: McpServerOptions = {
     {
       title: "Conciliar Movimiento Bancario",
       description:
-        "Ejecuta la conciliación bancaria de uno o más movimientos del mismo signo: 'match' (vincular factura/remisión/lote TPV o CFDI/gasto manual), 'direct' (clasificación directa con creación de gasto/ingreso y póliza) o 'transfer' (traspaso entre dos cuentas propias). Usa find_reconciliation_candidates antes para obtener IDs reales.",
+        "Ejecuta la conciliación bancaria de uno o más movimientos del mismo signo: 'match' (documento/CFDI/lote TPV), 'link_anticipo' (vincular un anticipo preexistente ya aplicado o aplicarlo primero a documentIds sin duplicar cobro), 'link_payment' (vincular cobro(s) ya capturados en payments), 'direct' (clasificación directa) o 'transfer' (traspaso entre cuentas). Las evidencias disponibles deben convertirse a anticipo antes de usarse como pago.",
       inputSchema: {
         bankAccountId: z.string().min(1).describe("ID de la cuenta bancaria del movimiento."),
         transactionIds: z
@@ -951,16 +951,28 @@ export function createEodcMcpServer(db: Firestore, options: McpServerOptions = {
           .min(1)
           .describe("IDs de movimiento(s) bancario(s) pendientes del mismo signo."),
         mode: z
-          .enum(["match", "direct", "transfer"])
-          .describe("Modo de conciliación: match (documento), direct (clasificación contable directa) o transfer (traspaso)."),
+          .enum(["match", "direct", "transfer", "link_anticipo", "link_payment"])
+          .describe("Modo de conciliación: match, link_anticipo, link_payment, direct o transfer."),
         documentIds: z
           .array(z.string().min(1))
           .optional()
-          .describe("Para mode='match': ID(s) de factura, remisión, gasto o CFDI de expenses_inbox."),
+          .describe("Para mode='match' (o destino opcional en 'link_anticipo' si el anticipo aún tiene saldo pendiente): ID(s) de factura, remisión, pedido, gasto o CFDI."),
         documentCollection: z
-          .enum(["facturas", "remisiones", "expenses", "expenses_inbox"])
+          .enum(["facturas", "remisiones", "expenses", "expenses_inbox", "anticipos", "payments"])
           .optional()
-          .describe("Colección explícita del documento en mode='match' (opcional)."),
+          .describe("Colección explícita del documento (opcional)."),
+        anticipoId: z
+          .string()
+          .optional()
+          .describe("Para mode='link_anticipo': ID del anticipo preexistente (ANT-XXXX) a vincular/aplicar sin crear otro ingreso."),
+        existingPaymentIds: z
+          .array(z.string().min(1))
+          .optional()
+          .describe("Para mode='link_payment': ID(s) de pagos preexistentes en payments sin conciliación bancaria."),
+        allowNewPaymentIfPreexisting: z
+          .boolean()
+          .optional()
+          .describe("Solo true si confirmas explícitamente registrar un pago nuevo aunque exista anticipo/pago/evidencia previa coincidente (defecto false)."),
         accountingAccountId: z
           .string()
           .optional()

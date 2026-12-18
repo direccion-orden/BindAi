@@ -1669,7 +1669,7 @@ export function ReconcilePanel({
 
               // Update Balances
               await updateDoc(doc(db, "companies", companyId, "accounts", selectedExpenseOrIncomeAccountId), {
-                balance: increment(-subtotalAmount)
+                balance: increment(subtotalAmount)
               });
               await updateDoc(doc(db, "companies", companyId, "accounts", bankAccountingId), {
                 balance: increment(-txAbsAmount)

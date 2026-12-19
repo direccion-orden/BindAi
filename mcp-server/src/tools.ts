@@ -726,11 +726,25 @@ export function createEodcMcpServer(db: Firestore, options: McpServerOptions = {
     {
       title: "Registrar Evidencia de Pago (Imagen o PDF)",
       description:
-        "Recibe una imagen o PDF enviado por el usuario en ChatGPT, lo valida y guarda en Firebase Storage y crea una nueva evidencia de pago (payment_evidences) pendiente de confirmación de Tesorería (confirmed=false). Usa search_order_catalog antes para resolver clientId y locationId reales.",
+        "Recibe una imagen o PDF enviado por el usuario (vía ChatGPT con 'file', o vía Muse/WhatsApp/cliente MCP estándar con 'fileUrl' HTTPS o 'fileBase64'), lo valida y guarda en Firebase Storage y crea una nueva evidencia de pago (payment_evidences) pendiente de confirmación de Tesorería (confirmed=false). Usa search_order_catalog antes para resolver clientId y locationId reales.",
       inputSchema: {
-        file: OpenAIUploadedFileSchema.describe(
-          "Archivo (imagen o PDF) enviado por el usuario en la conversación."
+        file: OpenAIUploadedFileSchema.optional().describe(
+          "Archivo (imagen o PDF) inyectado por ChatGPT en la conversación."
         ),
+        fileUrl: z
+          .string()
+          .optional()
+          .describe("URL pública HTTPS de la imagen o PDF del comprobante (útil para Muse / WhatsApp / clientes MCP estándar)."),
+        fileBase64: z
+          .string()
+          .optional()
+          .describe("Contenido base64 (o data URI 'data:image/jpeg;base64,...') del comprobante cuando no se envía URL."),
+        fileName: z.string().optional().describe("Nombre original del archivo si se usa fileUrl o fileBase64."),
+        mimeType: z.string().optional().describe("Tipo MIME opcional (se valida por firma real del archivo)."),
+        idempotencyKey: z
+          .string()
+          .optional()
+          .describe("Llave opcional para evitar duplicados al reintentar el mismo comprobante."),
         clientId: z.string().min(1).describe("ID del cliente obtenido con search_order_catalog (obligatorio)."),
         locationId: z.string().optional().describe("ID de la sucursal."),
         locationName: z.string().optional().describe("Nombre de la sucursal si no se conoce el ID."),

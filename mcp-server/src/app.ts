@@ -23,14 +23,111 @@ export interface AppDependencies {
   db: Firestore;
   storage?: EvidenceStorageLike;
   authorizer: UserAuthorizer;
+  authProxyFetcher?: typeof fetch;
+}
+
+function createFirebaseAuthProxyHandler(authDomain: string, fetcher: typeof fetch = fetch) {
+  return async (req: Request, res: Response) => {
+    if (!authDomain) {
+      res.status(502).send("Firebase authDomain is not configured.");
+      return;
+    }
+
+    try {
+      const targetUrl = `https://${authDomain}${req.originalUrl}`;
+      const forwardHeaders = new Headers();
+      const skipRequestHeaders = new Set([
+        "host",
+        "connection",
+        "content-length",
+        "transfer-encoding",
+        "accept-encoding",
+      ]);
+
+      for (const [k, v] of Object.entries(req.headers)) {
+        if (!v || skipRequestHeaders.has(k.toLowerCase())) continue;
+        forwardHeaders.set(k, Array.isArray(v) ? v.join(", ") : v);
+      }
+      if (req.headers.host) {
+        forwardHeaders.set("x-forwarded-host", req.headers.host);
+      }
+      forwardHeaders.set("x-forwarded-proto", "https");
+
+      let bodyBuffer: Uint8Array | undefined;
+      if (req.method !== "GET" && req.method !== "HEAD") {
+        const chunks: Buffer[] = [];
+        for await (const chunk of req) {
+          chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+        }
+        if (chunks.length > 0) {
+          bodyBuffer = Buffer.concat(chunks);
+        }
+      }
+
+      const upstream = await fetcher(targetUrl, {
+        method: req.method,
+        headers: forwardHeaders,
+        body: bodyBuffer ? (bodyBuffer as unknown as RequestInit["body"]) : undefined,
+        redirect: "manual",
+      });
+
+      const skipResponseHeaders = new Set([
+        "content-encoding",
+        "content-length",
+        "transfer-encoding",
+        "connection",
+        "x-frame-options",
+      ]);
+
+      res.status(upstream.status);
+      upstream.headers.forEach((value, key) => {
+        const lower = key.toLowerCase();
+        if (skipResponseHeaders.has(lower) || lower === "set-cookie") return;
+        res.setHeader(key, value);
+      });
+
+      const getSetCookie = (upstream.headers as unknown as { getSetCookie?: () => string[] }).getSetCookie;
+      const setCookies = typeof getSetCookie === "function" ? getSetCookie.call(upstream.headers) : [];
+      if (setCookies.length > 0) {
+        res.setHeader("set-cookie", setCookies);
+      }
+
+      const respBuf = Buffer.from(await upstream.arrayBuffer());
+      res.send(respBuf);
+    } catch (err) {
+      logEvent("ERROR", "firebase_auth_proxy_error", {
+        path: req.originalUrl,
+        error: err instanceof Error ? err.message : String(err),
+      });
+      if (!res.headersSent) {
+        res.status(502).send("Error al conectar con el proveedor de autenticación.");
+      }
+    }
+  };
 }
 
 export function createApp(deps: AppDependencies): Express {
-  const { config, db, storage, authorizer } = deps;
+  const { config, db, storage, authorizer, authProxyFetcher } = deps;
   const app = express();
 
   app.set("trust proxy", 1);
   app.disable("x-powered-by");
+
+  app.use((req, res, next) => {
+    res.setHeader("X-Content-Type-Options", "nosniff");
+    const isAuthFramePath = req.path.startsWith("/__/auth/") || req.path.startsWith("/__/firebase/");
+    res.setHeader("X-Frame-Options", isAuthFramePath ? "SAMEORIGIN" : "DENY");
+    res.setHeader("Referrer-Policy", "no-referrer");
+    next();
+  });
+
+  // Same-origin Firebase Auth proxy for Safari / iOS (eliminates cross-domain ITP redirect loops)
+  const firebaseAuthProxy = createFirebaseAuthProxyHandler(
+    config.firebaseWeb.authDomain,
+    authProxyFetcher || fetch
+  );
+  app.use("/__/auth", firebaseAuthProxy);
+  app.use("/__/firebase", firebaseAuthProxy);
 
   app.use(
     cors({
@@ -47,14 +144,7 @@ export function createApp(deps: AppDependencies): Express {
     })
   );
 
-  app.use((_req, res, next) => {
-    res.setHeader("X-Content-Type-Options", "nosniff");
-    res.setHeader("X-Frame-Options", "DENY");
-    res.setHeader("Referrer-Policy", "no-referrer");
-    next();
-  });
-
-  app.use(express.json({ limit: "1mb" }));
+  app.use(express.json({ limit: "22mb" }));
   app.use(express.urlencoded({ extended: false }));
 
   // Healthcheck (/health is not reserved by Cloud Run GFE; keep /healthz for local probes)

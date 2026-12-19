@@ -18,6 +18,23 @@ import {
 import { db, storage } from "@/lib/firebase/client";
 import { useAuth } from "@/context/AuthContext";
 import { formatMoney } from "@/lib/utils";
+import { formatDateDDMMYY, normalizeDate } from "@/lib/services/bankTransactionMatcher";
+
+const ISO_DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
+
+function toValidIsoDate(raw: unknown): string {
+  const norm = normalizeDate(raw, "");
+  return ISO_DATE_RE.test(norm) ? norm : "";
+}
+
+function formatBankTxOptionDate(raw: unknown): string {
+  const validIso = toValidIsoDate(raw);
+  if (validIso) {
+    return formatDateDDMMYY(validIso);
+  }
+  const clean = raw !== undefined && raw !== null ? String(raw).replace(/,+$/, "").trim() : "";
+  return clean ? `[Sin fecha: ${clean}]` : "[Sin fecha]";
+}
 
 const PAYMENT_TERMS = [
   { id: "1", name: "Efectivo" },
@@ -120,7 +137,16 @@ export default function NuevoAnticipoPage() {
 
     const unsubscribe = onSnapshot(q, (snap) => {
       const txs = snap.docs.map(d => ({ id: d.id, ...d.data() } as any));
-      const filtered = txs.filter(t => t.amount > 0 && !t.reconciled);
+      const filtered = txs
+        .filter(t => Number(t.amount) > 0 && !t.reconciled)
+        .sort((a, b) => {
+          const isoA = toValidIsoDate(a.date);
+          const isoB = toValidIsoDate(b.date);
+          if (isoA && isoB) return isoB.localeCompare(isoA);
+          if (isoA && !isoB) return -1;
+          if (!isoA && isoB) return 1;
+          return 0;
+        });
       setUnreconciledTransactions(filtered);
     }, (error) => {
       console.error("Error loading transactions:", error);
@@ -135,7 +161,8 @@ export default function NuevoAnticipoPage() {
       const matchedTx = unreconciledTransactions.find(t => t.id === selectedTransactionId);
       if (matchedTx) {
         if (matchedTx.reference) setReference(matchedTx.reference);
-        if (matchedTx.date) setReceivedAt(matchedTx.date);
+        const validDate = toValidIsoDate(matchedTx.date);
+        if (validDate) setReceivedAt(validDate);
         if (matchedTx.amount) setAmount(String(matchedTx.amount));
       }
     }
@@ -204,7 +231,8 @@ export default function NuevoAnticipoPage() {
       setAmount(String(ev.amount));
     }
     if (ev.date) {
-      setReceivedAt(ev.date);
+      const validDate = toValidIsoDate(ev.date);
+      if (validDate) setReceivedAt(validDate);
     }
     if (ev.notes) {
       setReference(ev.notes);
@@ -666,7 +694,7 @@ export default function NuevoAnticipoPage() {
                   <option value="manual">-- Crear registro manual (No sugerido) --</option>
                   {unreconciledTransactions.map((tx) => (
                     <option key={tx.id} value={tx.id}>
-                      {new Date(tx.date + "T12:00:00").toLocaleDateString()} - ${tx.amount.toLocaleString('es-MX')} - {tx.concept || tx.reference || 'Sin concepto'}
+                      {formatBankTxOptionDate(tx.date)} - ${Number(tx.amount || 0).toLocaleString('es-MX')} - {tx.concept || tx.reference || 'Sin concepto'}
                     </option>
                   ))}
                 </select>

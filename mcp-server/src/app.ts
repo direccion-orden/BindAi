@@ -4,6 +4,7 @@ import express, { type Express, type Request, type Response } from "express";
 import type { Firestore } from "firebase-admin/firestore";
 import {
   generateAccountsReceivablePdf,
+  generateSalesDocumentPdf,
   type EvidenceStorageLike,
 } from "../../src/lib/intelligence/index.js";
 import type { ServerConfig } from "./config.js";
@@ -15,7 +16,10 @@ import {
   createOAuthRouter,
 } from "./oauth.js";
 import { createRateLimiter } from "./rateLimit.js";
-import { verifyCxCPdfDownloadToken } from "./reportTokens.js";
+import {
+  verifyCxCPdfDownloadToken,
+  verifySalesDocPdfDownloadToken,
+} from "./reportTokens.js";
 import { createEodcMcpServer } from "./tools.js";
 
 export interface AppDependencies {
@@ -262,13 +266,19 @@ export function createApp(deps: AppDependencies): Express {
   app.get("/mcp", bearerAuth, methodNotAllowed);
   app.delete("/mcp", bearerAuth, methodNotAllowed);
 
-  // Signed temporary download endpoint for CxC PDF reports requested via MCP
+  // Signed temporary download endpoints for PDFs requested via MCP
   const reportDownloadLimiter = createRateLimiter({
     windowMs: 60_000,
     maxRequests: 30,
   });
 
-  app.get("/reports/cxc-pdf", reportDownloadLimiter, async (req: Request, res: Response) => {
+  const handleSignedPdfDownload = async <TPayload extends { uid: string; companyId: string }>(
+    req: Request,
+    res: Response,
+    verifyToken: (token: string) => Promise<TPayload>,
+    buildPdf: (payload: TPayload, actorEmail: string) => Promise<{ buffer: Buffer; fileName: string }>,
+    deniedEvent: string
+  ) => {
     const token = String(req.query.token || "").trim();
     if (!token) {
       res.status(400).json({ error: "missing_token", message: "Token de descarga requerido." });
@@ -276,27 +286,14 @@ export function createApp(deps: AppDependencies): Express {
     }
 
     try {
-      const payload = await verifyCxCPdfDownloadToken(config, token);
+      const payload = await verifyToken(token);
       const profile = await authorizer.revalidateUid(payload.uid);
       if (profile.companyId !== payload.companyId) {
         res.status(403).json({ error: "forbidden", message: "Empresa no autorizada." });
         return;
       }
 
-      const { buffer, fileName, reportData } = await generateAccountsReceivablePdf(
-        db,
-        payload.companyId,
-        payload.filters
-      );
-
-      logEvent("INFO", "cxc_pdf_downloaded", {
-        uid: profile.uid,
-        email: profile.email,
-        companyId: payload.companyId,
-        clientsCount: reportData.clientGroups.length,
-        totalCuentasCobrar: reportData.kpis.totalCuentasCobrar,
-      });
-
+      const { buffer, fileName } = await buildPdf(payload, profile.email);
       res.setHeader("Content-Type", "application/pdf");
       res.setHeader("Content-Disposition", `attachment; filename="${fileName}"`);
       res.setHeader("Cache-Control", "no-store");
@@ -304,10 +301,58 @@ export function createApp(deps: AppDependencies): Express {
       res.send(buffer);
     } catch (err) {
       const msg = err instanceof Error ? err.message : "Token inválido o expirado.";
-      logEvent("WARNING", "cxc_pdf_download_denied", { error: msg });
+      logEvent("WARNING", deniedEvent, { error: msg });
       res.status(401).json({ error: "invalid_download_token", message: msg });
     }
-  });
+  };
+
+  app.get("/reports/cxc-pdf", reportDownloadLimiter, (req: Request, res: Response) =>
+    handleSignedPdfDownload(
+      req,
+      res,
+      (token) => verifyCxCPdfDownloadToken(config, token),
+      async (payload, email) => {
+        const { buffer, fileName, reportData } = await generateAccountsReceivablePdf(
+          db,
+          payload.companyId,
+          payload.filters
+        );
+        logEvent("INFO", "cxc_pdf_downloaded", {
+          uid: payload.uid,
+          email,
+          companyId: payload.companyId,
+          clientsCount: reportData.clientGroups.length,
+          totalCuentasCobrar: reportData.kpis.totalCuentasCobrar,
+        });
+        return { buffer, fileName };
+      },
+      "cxc_pdf_download_denied"
+    )
+  );
+
+  app.get("/reports/document-pdf", reportDownloadLimiter, (req: Request, res: Response) =>
+    handleSignedPdfDownload(
+      req,
+      res,
+      (token) => verifySalesDocPdfDownloadToken(config, token),
+      async (payload, email) => {
+        const { buffer, fileName, document } = await generateSalesDocumentPdf(db, payload.companyId, {
+          documentType: payload.documentType,
+          documentId: payload.documentId,
+        });
+        logEvent("INFO", "sales_doc_pdf_downloaded", {
+          uid: payload.uid,
+          email,
+          companyId: payload.companyId,
+          documentType: payload.documentType,
+          documentId: document.id,
+          documentNumber: document.documentNumber,
+        });
+        return { buffer, fileName };
+      },
+      "sales_doc_pdf_download_denied"
+    )
+  );
 
   return app;
 }

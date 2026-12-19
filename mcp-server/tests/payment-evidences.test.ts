@@ -419,5 +419,62 @@ describe("MCP Payment Evidence Upload Tool (Image & PDF via openai/fileParams)",
     assert.equal(fetchCount, prevFetches);
     assert.equal(uploads.length, 2);
     assert.equal(Object.keys(store.payment_evidences).length, 2);
+
+    // 6. Generic / Muse client: fileBase64 data URI upload & SHA-256 content deduplication
+    const pngBase64 = samplePng.toString("base64");
+    const b64Res = await createPaymentEvidence(
+      db,
+      storage,
+      COMPANY_ID,
+      {
+        fileBase64: `data:image/png;base64,${pngBase64}`,
+        fileName: "comprobante-muse.png",
+        clientId: "cli-1",
+        amount: 2500,
+        notes: "Enviado desde Muse WhatsApp",
+      },
+      { uid: "uid-ventas", email: "ventas@ordendelascosas.com" },
+      { storageBucket: "test-bucket.firebasestorage.app" }
+    );
+    assert.equal(b64Res.data.deduplicated, false);
+    assert.equal(b64Res.data.evidence.fileType, "image");
+    assert.equal(b64Res.data.evidence.mimeType, "image/png");
+    assert.equal(b64Res.data.evidence.fileName, "comprobante-muse.png");
+    assert.equal(b64Res.data.evidence.amount, 2500);
+    assert.equal(uploads.length, 3);
+
+    const b64Retry = await createPaymentEvidence(
+      db,
+      storage,
+      COMPANY_ID,
+      {
+        fileBase64: pngBase64,
+        clientId: "cli-1",
+      },
+      { uid: "uid-ventas", email: "ventas@ordendelascosas.com" },
+      { storageBucket: "test-bucket.firebasestorage.app" }
+    );
+    assert.equal(b64Retry.data.deduplicated, true);
+    assert.equal(b64Retry.data.evidence.id, b64Res.data.evidence.id);
+    assert.equal(uploads.length, 3);
+
+    // 7. Generic / Muse client: fileUrl HTTPS upload without ChatGPT file_id
+    const urlRes = await createPaymentEvidence(
+      db,
+      storage,
+      COMPANY_ID,
+      {
+        fileUrl: "https://files.oaiusercontent.com/comprobante-pdf",
+        fileName: "spei.pdf",
+        clientId: "cli-1",
+        idempotencyKey: "muse-msg-999",
+      },
+      { uid: "uid-ventas", email: "ventas@ordendelascosas.com" },
+      { storageBucket: "test-bucket.firebasestorage.app", fetcher: mockFetcher }
+    );
+    assert.equal(urlRes.data.deduplicated, false);
+    assert.equal(urlRes.data.evidence.fileType, "pdf");
+    assert.equal(urlRes.data.evidence.fileName, "spei.pdf");
+    assert.equal(uploads.length, 4);
   });
 });

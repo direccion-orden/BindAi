@@ -23,14 +23,20 @@ export interface EvidenceStorageLike {
 }
 
 export interface McpUploadedFileInput {
-  download_url: string;
-  file_id: string;
+  download_url?: string;
+  file_id?: string;
+  base64?: string;
   mime_type?: string;
   file_name?: string;
 }
 
 export interface CreatePaymentEvidenceInput {
-  file: McpUploadedFileInput;
+  file?: McpUploadedFileInput;
+  fileUrl?: string;
+  fileBase64?: string;
+  fileName?: string;
+  mimeType?: string;
+  idempotencyKey?: string;
   clientId: string;
   locationId?: string;
   locationName?: string;
@@ -398,6 +404,27 @@ function serializeEvidenceDoc(
   };
 }
 
+function decodeBase64Evidence(rawInput: string): Buffer {
+  let raw = rawInput.trim();
+  const dataUriMatch = raw.match(/^data:[^;]+;base64,([\s\S]+)$/i);
+  if (dataUriMatch) {
+    raw = dataUriMatch[1];
+  }
+  const clean = raw.replace(/\s+/g, "");
+  if (!clean) {
+    throw new Error("El contenido base64 de la evidencia está vacío.");
+  }
+  const estimatedBytes = Math.floor((clean.length * 3) / 4);
+  if (estimatedBytes > MAX_EVIDENCE_BYTES + 4) {
+    throw new Error("El archivo excede el tamaño máximo permitido (15 MB).");
+  }
+  const buffer = Buffer.from(clean, "base64");
+  if (buffer.byteLength > MAX_EVIDENCE_BYTES) {
+    throw new Error("El archivo excede el tamaño máximo permitido (15 MB).");
+  }
+  return buffer;
+}
+
 export async function createPaymentEvidence(
   db: Firestore,
   storage: EvidenceStorageLike,
@@ -409,33 +436,43 @@ export async function createPaymentEvidence(
   if (!input.clientId?.trim()) {
     throw new Error("clientId es obligatorio para crear una evidencia de pago.");
   }
-  if (!input.file?.download_url?.trim() || !input.file?.file_id?.trim()) {
-    throw new Error("Debes adjuntar una imagen o archivo PDF válido.");
+
+  const downloadUrl = (input.file?.download_url || input.fileUrl || "").trim();
+  const rawBase64 = (input.file?.base64 || input.fileBase64 || "").trim();
+  const explicitFileId = (input.file?.file_id || input.idempotencyKey || "").trim();
+  const preferredFileName = input.file?.file_name || input.fileName;
+
+  if (!downloadUrl && !rawBase64) {
+    throw new Error(
+      "Debes adjuntar una imagen o PDF mediante 'file' (ChatGPT), 'fileUrl' (URL HTTPS) o 'fileBase64' (base64)."
+    );
   }
 
   const companyRef = db.collection("companies").doc(companyId);
   const evidencesCol = companyRef.collection("payment_evidences");
 
-  // 1. Idempotency check by ChatGPT file_id before downloading/uploading
-  const existingByFileSnap = await evidencesCol
-    .where("mcpFileId", "==", input.file.file_id.trim())
-    .limit(1)
-    .get();
-  if (!existingByFileSnap.empty) {
-    const existingDoc = existingByFileSnap.docs[0];
-    return buildResult(
-      companyId,
-      {
-        evidence: serializeEvidenceDoc(
-          existingDoc.id,
-          existingDoc.data() as Record<string, unknown>,
-          new Date().toISOString()
-        ),
-        deduplicated: true,
-      },
-      1,
-      ["Evidencia retornada por file_id existente (sin duplicar)."]
-    );
+  // 1. Idempotency check by explicit file_id / idempotencyKey before downloading
+  if (explicitFileId) {
+    const existingByFileSnap = await evidencesCol
+      .where("mcpFileId", "==", explicitFileId)
+      .limit(1)
+      .get();
+    if (!existingByFileSnap.empty) {
+      const existingDoc = existingByFileSnap.docs[0];
+      return buildResult(
+        companyId,
+        {
+          evidence: serializeEvidenceDoc(
+            existingDoc.id,
+            existingDoc.data() as Record<string, unknown>,
+            new Date().toISOString()
+          ),
+          deduplicated: true,
+        },
+        1,
+        ["Evidencia retornada por identificador existente (sin duplicar)."]
+      );
+    }
   }
 
   // 2. Validate client & location before downloading/uploading
@@ -470,10 +507,38 @@ export async function createPaymentEvidence(
     resolvedAmount = roundMoney(num);
   }
 
-  // 3. Download binary safely and validate magic bytes (image or PDF)
-  const { buffer } = await downloadFileFromUrl(input.file.download_url, runtime.fetcher || fetch);
+  // 3. Obtain binary (base64 or HTTPS URL) and validate magic bytes (image or PDF)
+  const buffer = rawBase64
+    ? decodeBase64Evidence(rawBase64)
+    : (await downloadFileFromUrl(downloadUrl, runtime.fetcher || fetch)).buffer;
   const detected = detectEvidenceFormat(buffer);
-  const cleanFileName = buildSafeEvidenceFileName(input.file.file_name, detected);
+  const cleanFileName = buildSafeEvidenceFileName(preferredFileName, detected);
+  const resolvedMcpFileId =
+    explicitFileId ||
+    `sha256:${crypto.createHash("sha256").update(buffer).digest("hex").slice(0, 32)}`;
+
+  if (!explicitFileId) {
+    const existingByHashSnap = await evidencesCol
+      .where("mcpFileId", "==", resolvedMcpFileId)
+      .limit(1)
+      .get();
+    if (!existingByHashSnap.empty) {
+      const existingDoc = existingByHashSnap.docs[0];
+      return buildResult(
+        companyId,
+        {
+          evidence: serializeEvidenceDoc(
+            existingDoc.id,
+            existingDoc.data() as Record<string, unknown>,
+            new Date().toISOString()
+          ),
+          deduplicated: true,
+        },
+        rawLocations.length + 2,
+        ["Evidencia retornada por huella del archivo existente (sin duplicar)."]
+      );
+    }
+  }
 
   // 4. Upload to Firebase Storage with download token matching client SDK URL format
   const bucket = runtime.storageBucket
@@ -526,7 +591,7 @@ export async function createPaymentEvidence(
     createdBy: actor.email,
     createdByUid: actor.uid,
     createdVia: "mcp",
-    mcpFileId: input.file.file_id.trim(),
+    mcpFileId: resolvedMcpFileId,
     createdAt: FieldValue.serverTimestamp(),
     updatedAt: FieldValue.serverTimestamp(),
   };

@@ -95,6 +95,35 @@ function verifyPkceS256(codeVerifier: string, expectedChallenge: string): boolea
   return crypto.timingSafeEqual(a, b);
 }
 
+function extractClientIdFromRequest(req: Request, body: Record<string, unknown>): string {
+  const bodyClientId = typeof body.client_id === "string" ? body.client_id.trim() : "";
+  if (bodyClientId) return bodyClientId;
+
+  const authHeader = req.headers.authorization || "";
+  const basicMatch = /^Basic\s+(.+)$/i.exec(authHeader.trim());
+  if (!basicMatch) return "";
+
+  try {
+    const decoded = Buffer.from(basicMatch[1].trim(), "base64").toString("utf8");
+    const colonIdx = decoded.indexOf(":");
+    const rawUser = colonIdx >= 0 ? decoded.slice(0, colonIdx) : decoded;
+    return decodeURIComponent(rawUser.replace(/\+/g, "%20")).trim();
+  } catch {
+    return "";
+  }
+}
+
+function resolveSameOriginAuthDomain(config: ServerConfig): string {
+  if (config.baseUrl.startsWith("https://")) {
+    try {
+      return new URL(config.baseUrl).host;
+    } catch {
+      return config.firebaseWeb.authDomain;
+    }
+  }
+  return config.firebaseWeb.authDomain;
+}
+
 export interface AuthenticatedMcpRequest extends Request {
   auth?: AuthInfo;
 }
@@ -150,7 +179,7 @@ export function createOAuthRouter(config: ServerConfig, authorizer: UserAuthoriz
       response_types_supported: ["code"],
       response_modes_supported: ["query"],
       grant_types_supported: ["authorization_code", "refresh_token"],
-      token_endpoint_auth_methods_supported: ["none", "client_secret_post"],
+      token_endpoint_auth_methods_supported: ["none", "client_secret_post", "client_secret_basic"],
       code_challenge_methods_supported: ["S256"],
       scopes_supported: SUPPORTED_SCOPES,
     });
@@ -195,6 +224,7 @@ export function createOAuthRouter(config: ServerConfig, authorizer: UserAuthoriz
       logEvent("INFO", "oauth_client_registered", {
         clientName,
         redirectUrisCount: redirectUris.length,
+        requestedAuthMethod: typeof body.token_endpoint_auth_method === "string" ? body.token_endpoint_auth_method : "none",
       });
 
       res.status(201).json({
@@ -312,7 +342,10 @@ export function createOAuthRouter(config: ServerConfig, authorizer: UserAuthoriz
         scope: effectiveScope,
       });
 
-      const firebaseConfigJson = JSON.stringify(config.firebaseWeb);
+      const firebaseConfigJson = JSON.stringify({
+        ...config.firebaseWeb,
+        authDomain: resolveSameOriginAuthDomain(config),
+      });
 
       res.setHeader("Content-Type", "text/html; charset=utf-8");
       res.setHeader("Cache-Control", "no-store");
@@ -331,6 +364,7 @@ export function createOAuthRouter(config: ServerConfig, authorizer: UserAuthoriz
     .box { background: #faf9f7; border: 1px solid #e7e5e4; border-radius: 10px; padding: 14px; margin-bottom: 20px; font-size: 13px; }
     .box strong { color: #1c1917; }
     button { width: 100%; padding: 12px 16px; border: 0; border-radius: 10px; background: #1c1917; color: #fff; font-weight: 600; font-size: 14px; cursor: pointer; display: flex; align-items: center; justify-content: center; gap: 10px; }
+    button.secondary { margin-top: 10px; background: #f5f5f4; color: #1c1917; border: 1px solid #d6d3d1; font-size: 13px; }
     button:disabled { opacity: 0.6; cursor: not-allowed; }
     .err { display: none; margin-top: 14px; padding: 10px 12px; border-radius: 8px; background: #fef2f2; border: 1px solid #fecaca; color: #b91c1c; font-size: 13px; }
     .note { margin-top: 16px; font-size: 12px; color: #78716c; text-align: center; }
@@ -346,25 +380,83 @@ export function createOAuthRouter(config: ServerConfig, authorizer: UserAuthoriz
       <div><strong>Alcance:</strong> ${escapeHtml(effectiveScope)} (lectura global; escritura acotada a pedidos, evidencias y conciliación bancaria)</div>
     </div>
     <button id="loginBtn" type="button">Iniciar sesión con Google (@${escapeHtml(config.allowedEmailDomain)})</button>
+    <button id="copyBtn" type="button" class="secondary" style="display:none;">Copiar enlace para abrir en Safari / Chrome</button>
     <div id="errorBox" class="err"></div>
     <div class="note">EODC Intelligence MCP Server</div>
   </div>
   <script type="module">
     import { initializeApp } from "https://www.gstatic.com/firebasejs/11.6.0/firebase-app.js";
-    import { getAuth, GoogleAuthProvider, signInWithPopup, signInWithRedirect, getRedirectResult } from "https://www.gstatic.com/firebasejs/11.6.0/firebase-auth.js";
+    import { getAuth, GoogleAuthProvider, signInWithPopup, signInWithRedirect, getRedirectResult, setPersistence, browserLocalPersistence } from "https://www.gstatic.com/firebasejs/11.6.0/firebase-auth.js";
 
     const firebaseConfig = ${firebaseConfigJson};
     const oauthParams = ${oauthPayloadJson};
     const STORAGE_KEY = "eodc_mcp_oauth_params";
+    const PENDING_KEY = "eodc_mcp_oauth_redirect_pending";
     const btn = document.getElementById("loginBtn");
+    const copyBtn = document.getElementById("copyBtn");
     const errBox = document.getElementById("errorBox");
+    const isIOS = /iPhone|iPad|iPod/i.test(navigator.userAgent || "");
 
-    const showError = (msg) => {
+    const saveParamsForRedirect = () => {
+      try { sessionStorage.setItem(STORAGE_KEY, JSON.stringify(oauthParams)); } catch {}
+      try { localStorage.setItem(STORAGE_KEY, JSON.stringify({ params: oauthParams, ts: Date.now() })); } catch {}
+      try { sessionStorage.setItem(PENDING_KEY, "1"); } catch {}
+      try { localStorage.setItem(PENDING_KEY, String(Date.now())); } catch {}
+    };
+
+    const readSavedParams = () => {
+      try {
+        const s = sessionStorage.getItem(STORAGE_KEY);
+        if (s) return JSON.parse(s);
+      } catch {}
+      try {
+        const l = localStorage.getItem(STORAGE_KEY);
+        if (l) {
+          const parsed = JSON.parse(l);
+          if (parsed && parsed.params && Date.now() - Number(parsed.ts || 0) < 10 * 60 * 1000) {
+            return parsed.params;
+          }
+        }
+      } catch {}
+      return oauthParams;
+    };
+
+    const clearSavedRedirectState = () => {
+      try { sessionStorage.removeItem(STORAGE_KEY); } catch {}
+      try { sessionStorage.removeItem(PENDING_KEY); } catch {}
+      try { localStorage.removeItem(STORAGE_KEY); } catch {}
+      try { localStorage.removeItem(PENDING_KEY); } catch {}
+    };
+
+    const wasRedirectPending = () => {
+      try { if (sessionStorage.getItem(PENDING_KEY)) return true; } catch {}
+      try {
+        const ts = Number(localStorage.getItem(PENDING_KEY) || "0");
+        if (ts && Date.now() - ts < 5 * 60 * 1000) return true;
+      } catch {}
+      return false;
+    };
+
+    const showError = (msg, showCopyFallback = false) => {
       errBox.textContent = msg;
       errBox.style.display = "block";
+      if (showCopyFallback) copyBtn.style.display = "flex";
       btn.disabled = false;
       btn.textContent = "Iniciar sesión con Google (@${escapeHtml(config.allowedEmailDomain)})";
     };
+
+    copyBtn.addEventListener("click", async () => {
+      try {
+        await navigator.clipboard.writeText(window.location.href);
+        copyBtn.textContent = "Enlace copiado — pégalo en Safari / Chrome";
+      } catch {
+        prompt("Copia este enlace y ábrelo en Safari / Chrome:", window.location.href);
+      }
+    });
+
+    if (isIOS) {
+      copyBtn.style.display = "flex";
+    }
 
     const completeOAuthWithUser = async (user, paramsToUse) => {
       btn.disabled = true;
@@ -379,7 +471,7 @@ export function createOAuthRouter(config: ServerConfig, authorizer: UserAuthoriz
       if (!resp.ok || !data.redirect_to) {
         throw new Error(data.error_description || data.error || "No autorizado");
       }
-      sessionStorage.removeItem(STORAGE_KEY);
+      clearSavedRedirectState();
       window.location.href = data.redirect_to;
     };
 
@@ -389,37 +481,56 @@ export function createOAuthRouter(config: ServerConfig, authorizer: UserAuthoriz
     } else {
       const app = initializeApp(firebaseConfig);
       const auth = getAuth(app);
+      setPersistence(auth, browserLocalPersistence).catch(() => {});
       const provider = new GoogleAuthProvider();
       provider.setCustomParameters({ hd: "${escapeHtml(config.allowedEmailDomain)}", prompt: "select_account" });
 
-      // Handle redirect fallback result if popup was blocked
+      const pendingRedirect = wasRedirectPending();
       getRedirectResult(auth)
         .then(async (redirectResult) => {
-          if (redirectResult && redirectResult.user) {
-            const savedRaw = sessionStorage.getItem(STORAGE_KEY);
-            const paramsToUse = savedRaw ? JSON.parse(savedRaw) : oauthParams;
-            await completeOAuthWithUser(redirectResult.user, paramsToUse);
+          const resolvedUser = (redirectResult && redirectResult.user) || (pendingRedirect ? auth.currentUser : null);
+          if (resolvedUser) {
+            const paramsToUse = readSavedParams();
+            await completeOAuthWithUser(resolvedUser, paramsToUse);
+          } else if (pendingRedirect) {
+            clearSavedRedirectState();
+            showError(
+              "Tu navegador embebido no conservó la sesión al volver de Google. Toca 'Copiar enlace' y ábrelo directamente en Safari.",
+              true
+            );
           }
         })
         .catch((e) => {
-          showError(e && e.message ? e.message : "Error al completar inicio de sesión");
+          clearSavedRedirectState();
+          showError(e && e.message ? e.message : "Error al completar inicio de sesión", true);
         });
 
       btn.addEventListener("click", async () => {
         errBox.style.display = "none";
         btn.disabled = true;
         btn.textContent = "Verificando acceso...";
+        if (isIOS) {
+          try {
+            saveParamsForRedirect();
+            await signInWithRedirect(auth, provider);
+            return;
+          } catch (e) {
+            clearSavedRedirectState();
+            showError(e && e.message ? e.message : "Error al redirigir a Google", true);
+            return;
+          }
+        }
         try {
           const result = await signInWithPopup(auth, provider);
           await completeOAuthWithUser(result.user, oauthParams);
         } catch (e) {
           const code = e && e.code ? String(e.code) : "";
           if (code === "auth/popup-blocked" || code === "auth/operation-not-supported-in-this-environment") {
-            sessionStorage.setItem(STORAGE_KEY, JSON.stringify(oauthParams));
+            saveParamsForRedirect();
             await signInWithRedirect(auth, provider);
             return;
           }
-          showError(e && e.message ? e.message : "Error al iniciar sesión");
+          showError(e && e.message ? e.message : "Error al iniciar sesión", isIOS);
         }
       });
     }
@@ -564,11 +675,19 @@ export function createOAuthRouter(config: ServerConfig, authorizer: UserAuthoriz
 
       if (grantType === "authorization_code") {
         const code = String(body.code || "");
-        const clientId = String(body.client_id || "");
+        const clientId = extractClientIdFromRequest(req, body);
         const redirectUri = String(body.redirect_uri || "");
         const codeVerifier = String(body.code_verifier || "");
 
         if (!code || !clientId || !redirectUri || !codeVerifier) {
+          logEvent("WARNING", "oauth_token_error", {
+            grantType,
+            reason: "missing_required_fields",
+            hasCode: Boolean(code),
+            hasClientId: Boolean(clientId),
+            hasRedirectUri: Boolean(redirectUri),
+            hasCodeVerifier: Boolean(codeVerifier),
+          });
           res.status(400).json({
             error: "invalid_request",
             error_description: "code, client_id, redirect_uri, and code_verifier are required.",
@@ -578,16 +697,22 @@ export function createOAuthRouter(config: ServerConfig, authorizer: UserAuthoriz
 
         const { payload } = await jwtVerify(code, key, { issuer: config.baseUrl });
         if (payload.typ !== "auth_code") {
+          logEvent("WARNING", "oauth_token_error", { grantType, reason: "invalid_code_type" });
           res.status(400).json({ error: "invalid_grant", error_description: "Invalid code type." });
           return;
         }
         const claims = payload as unknown as AuthCodeClaims;
 
         if (!markJtiUsed(claims.jti, config.authCodeTtlSeconds)) {
+          logEvent("WARNING", "oauth_token_error", { grantType, reason: "code_already_used" });
           res.status(400).json({ error: "invalid_grant", error_description: "Code already used." });
           return;
         }
         if (claims.client_id !== clientId || claims.redirect_uri !== redirectUri) {
+          logEvent("WARNING", "oauth_token_error", {
+            grantType,
+            reason: claims.client_id !== clientId ? "client_id_mismatch" : "redirect_uri_mismatch",
+          });
           res.status(400).json({
             error: "invalid_grant",
             error_description: "client_id or redirect_uri mismatch.",
@@ -595,6 +720,7 @@ export function createOAuthRouter(config: ServerConfig, authorizer: UserAuthoriz
           return;
         }
         if (!verifyPkceS256(codeVerifier, claims.code_challenge)) {
+          logEvent("WARNING", "oauth_token_error", { grantType, reason: "pkce_verification_failed" });
           res.status(400).json({
             error: "invalid_grant",
             error_description: "PKCE code_verifier verification failed.",
@@ -622,7 +748,9 @@ export function createOAuthRouter(config: ServerConfig, authorizer: UserAuthoriz
 
       if (grantType === "refresh_token") {
         const refreshToken = String(body.refresh_token || "");
+        const reqClientId = extractClientIdFromRequest(req, body);
         if (!refreshToken) {
+          logEvent("WARNING", "oauth_token_error", { grantType, reason: "missing_refresh_token" });
           res.status(400).json({
             error: "invalid_request",
             error_description: "refresh_token is required.",
@@ -632,11 +760,13 @@ export function createOAuthRouter(config: ServerConfig, authorizer: UserAuthoriz
 
         const { payload } = await jwtVerify(refreshToken, key, { issuer: config.baseUrl });
         if (payload.typ !== "refresh") {
+          logEvent("WARNING", "oauth_token_error", { grantType, reason: "invalid_refresh_type" });
           res.status(400).json({ error: "invalid_grant", error_description: "Invalid token type." });
           return;
         }
         const claims = payload as unknown as RefreshTokenClaims;
-        if (body.client_id && String(body.client_id) !== claims.client_id) {
+        if (reqClientId && reqClientId !== claims.client_id) {
+          logEvent("WARNING", "oauth_token_error", { grantType, reason: "refresh_client_id_mismatch" });
           res.status(400).json({ error: "invalid_grant", error_description: "client_id mismatch." });
           return;
         }

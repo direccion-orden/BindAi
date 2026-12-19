@@ -22,6 +22,7 @@ import {
   listExpensesAndCosts,
   listSalesDocuments,
   reconcileBankTransaction,
+  resolveSalesDocumentForPdf,
   searchOrderCatalog,
   unreconcileBankTransactionServer,
   updateSalesOrder,
@@ -32,7 +33,10 @@ import {
 import type { ServerConfig } from "./config.js";
 import type { UserAuthorizer } from "./firebase.js";
 import { logEvent } from "./logger.js";
-import { createCxCPdfDownloadToken } from "./reportTokens.js";
+import {
+  createCxCPdfDownloadToken,
+  createSalesDocPdfDownloadToken,
+} from "./reportTokens.js";
 
 const READ_ONLY_ANNOTATIONS = {
   readOnlyHint: true,
@@ -726,11 +730,25 @@ export function createEodcMcpServer(db: Firestore, options: McpServerOptions = {
     {
       title: "Registrar Evidencia de Pago (Imagen o PDF)",
       description:
-        "Recibe una imagen o PDF enviado por el usuario en ChatGPT, lo valida y guarda en Firebase Storage y crea una nueva evidencia de pago (payment_evidences) pendiente de confirmación de Tesorería (confirmed=false). Usa search_order_catalog antes para resolver clientId y locationId reales.",
+        "Recibe una imagen o PDF enviado por el usuario (vía ChatGPT con 'file', o vía Muse/WhatsApp/cliente MCP estándar con 'fileUrl' HTTPS o 'fileBase64'), lo valida y guarda en Firebase Storage y crea una nueva evidencia de pago (payment_evidences) pendiente de confirmación de Tesorería (confirmed=false). Usa search_order_catalog antes para resolver clientId y locationId reales.",
       inputSchema: {
-        file: OpenAIUploadedFileSchema.describe(
-          "Archivo (imagen o PDF) enviado por el usuario en la conversación."
+        file: OpenAIUploadedFileSchema.optional().describe(
+          "Archivo (imagen o PDF) inyectado por ChatGPT en la conversación."
         ),
+        fileUrl: z
+          .string()
+          .optional()
+          .describe("URL pública HTTPS de la imagen o PDF del comprobante (útil para Muse / WhatsApp / clientes MCP estándar)."),
+        fileBase64: z
+          .string()
+          .optional()
+          .describe("Contenido base64 (o data URI 'data:image/jpeg;base64,...') del comprobante cuando no se envía URL."),
+        fileName: z.string().optional().describe("Nombre original del archivo si se usa fileUrl o fileBase64."),
+        mimeType: z.string().optional().describe("Tipo MIME opcional (se valida por firma real del archivo)."),
+        idempotencyKey: z
+          .string()
+          .optional()
+          .describe("Llave opcional para evitar duplicados al reintentar el mismo comprobante."),
         clientId: z.string().min(1).describe("ID del cliente obtenido con search_order_catalog (obligatorio)."),
         locationId: z.string().optional().describe("ID de la sucursal."),
         locationName: z.string().optional().describe("Nombre de la sucursal si no se conoce el ID."),
@@ -841,6 +859,88 @@ export function createEodcMcpServer(db: Firestore, options: McpServerOptions = {
               "Reporte PDF Detalle de Cuentas por Cobrar en MXN con IVA (facturas, remisiones, pedidos y anticipos).",
             warnings: reportData.warnings,
             scannedDocsCount: reportData.scannedDocsCount,
+            generatedAt: new Date().toISOString(),
+          },
+        };
+      })
+  );
+
+  // 17. export_sales_document_pdf (solo lectura: enlace firmado para descargar PDF de pedido o remisión)
+  server.registerTool(
+    "export_sales_document_pdf",
+    {
+      title: "Exportar PDF de Pedido o Remisión",
+      description:
+        "Genera el PDF oficial de un Pedido ('pedido') o Remisión ('remision') por ID o folio (ej. 'PED-02950', 'REM-37214') y devuelve un enlace temporal HTTPS (downloadUrl) listo para descargar o compartir con el cliente.",
+      inputSchema: {
+        documentType: z
+          .enum(["pedido", "remision"])
+          .describe("Tipo de documento a exportar: 'pedido' o 'remision'."),
+        documentId: z.string().optional().describe("ID interno del documento en Firestore."),
+        documentNumber: z
+          .string()
+          .optional()
+          .describe("Folio legible del documento (ej. 'PED-02950', 'REM-37214' o '37214')."),
+      },
+      annotations: READ_ONLY_ANNOTATIONS,
+    },
+    async (args, extra) =>
+      withAudit("export_sales_document_pdf", args, extra.authInfo, async (ctx) => {
+        if (!options.config) {
+          throw new Error("Configuración del servidor faltante para generar enlace de descarga.");
+        }
+        const document = await resolveSalesDocumentForPdf(db, ctx.companyId, {
+          documentType: args.documentType,
+          documentId: args.documentId,
+          documentNumber: args.documentNumber,
+        });
+        const { downloadUrl, expiresAt } = await createSalesDocPdfDownloadToken(options.config, {
+          uid: ctx.uid,
+          companyId: ctx.companyId,
+          documentType: document.documentType,
+          documentId: document.id,
+        });
+        const cleanNum =
+          document.documentNumber.trim().replace(/[^A-Za-z0-9._-]+/g, "_").replace(/^_+|_+$/g, "") ||
+          document.documentType;
+        const fileName = `${cleanNum}.pdf`;
+
+        const today = getMexicoTodayISO();
+        return {
+          data: {
+            downloadUrl,
+            fileName,
+            mimeType: "application/pdf",
+            expiresAt,
+            documentType: document.documentType,
+            documentId: document.id,
+            documentNumber: document.documentNumber,
+            clientId: document.clientId,
+            clientName: document.clientName,
+            clientNumber: document.clientNumber,
+            status: document.statusLabel,
+            issuedDate: document.issuedDate,
+            itemsCount: document.items.length,
+            subtotal: document.subtotal,
+            discount: document.discount,
+            tax: document.tax,
+            total: document.total,
+            paidAmount: document.paidAmount,
+            pendingAmount: document.pendingAmount,
+          },
+          metadata: {
+            companyId: ctx.companyId,
+            currency: "MXN",
+            appliedRange: {
+              startDate: today,
+              endDate: today,
+              label: document.documentNumber,
+              timezone: "America/Mexico_City",
+            },
+            taxCriteria:
+              "Documento de venta con totales e impuestos recalculados de forma segura (incluyendo sanitización de descuentos heredados).",
+            warnings: [],
+            scannedDocsCount: 1,
             generatedAt: new Date().toISOString(),
           },
         };

@@ -4,6 +4,7 @@ import express, { type Express, type Request, type Response } from "express";
 import type { Firestore } from "firebase-admin/firestore";
 import {
   generateAccountsReceivablePdf,
+  generateSalesDocumentPdf,
   type EvidenceStorageLike,
 } from "../../src/lib/intelligence/index.js";
 import type { ServerConfig } from "./config.js";
@@ -15,7 +16,10 @@ import {
   createOAuthRouter,
 } from "./oauth.js";
 import { createRateLimiter } from "./rateLimit.js";
-import { verifyCxCPdfDownloadToken } from "./reportTokens.js";
+import {
+  verifyCxCPdfDownloadToken,
+  verifySalesDocPdfDownloadToken,
+} from "./reportTokens.js";
 import { createEodcMcpServer } from "./tools.js";
 
 export interface AppDependencies {
@@ -23,14 +27,111 @@ export interface AppDependencies {
   db: Firestore;
   storage?: EvidenceStorageLike;
   authorizer: UserAuthorizer;
+  authProxyFetcher?: typeof fetch;
+}
+
+function createFirebaseAuthProxyHandler(authDomain: string, fetcher: typeof fetch = fetch) {
+  return async (req: Request, res: Response) => {
+    if (!authDomain) {
+      res.status(502).send("Firebase authDomain is not configured.");
+      return;
+    }
+
+    try {
+      const targetUrl = `https://${authDomain}${req.originalUrl}`;
+      const forwardHeaders = new Headers();
+      const skipRequestHeaders = new Set([
+        "host",
+        "connection",
+        "content-length",
+        "transfer-encoding",
+        "accept-encoding",
+      ]);
+
+      for (const [k, v] of Object.entries(req.headers)) {
+        if (!v || skipRequestHeaders.has(k.toLowerCase())) continue;
+        forwardHeaders.set(k, Array.isArray(v) ? v.join(", ") : v);
+      }
+      if (req.headers.host) {
+        forwardHeaders.set("x-forwarded-host", req.headers.host);
+      }
+      forwardHeaders.set("x-forwarded-proto", "https");
+
+      let bodyBuffer: Uint8Array | undefined;
+      if (req.method !== "GET" && req.method !== "HEAD") {
+        const chunks: Buffer[] = [];
+        for await (const chunk of req) {
+          chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+        }
+        if (chunks.length > 0) {
+          bodyBuffer = Buffer.concat(chunks);
+        }
+      }
+
+      const upstream = await fetcher(targetUrl, {
+        method: req.method,
+        headers: forwardHeaders,
+        body: bodyBuffer ? (bodyBuffer as unknown as RequestInit["body"]) : undefined,
+        redirect: "manual",
+      });
+
+      const skipResponseHeaders = new Set([
+        "content-encoding",
+        "content-length",
+        "transfer-encoding",
+        "connection",
+        "x-frame-options",
+      ]);
+
+      res.status(upstream.status);
+      upstream.headers.forEach((value, key) => {
+        const lower = key.toLowerCase();
+        if (skipResponseHeaders.has(lower) || lower === "set-cookie") return;
+        res.setHeader(key, value);
+      });
+
+      const getSetCookie = (upstream.headers as unknown as { getSetCookie?: () => string[] }).getSetCookie;
+      const setCookies = typeof getSetCookie === "function" ? getSetCookie.call(upstream.headers) : [];
+      if (setCookies.length > 0) {
+        res.setHeader("set-cookie", setCookies);
+      }
+
+      const respBuf = Buffer.from(await upstream.arrayBuffer());
+      res.send(respBuf);
+    } catch (err) {
+      logEvent("ERROR", "firebase_auth_proxy_error", {
+        path: req.originalUrl,
+        error: err instanceof Error ? err.message : String(err),
+      });
+      if (!res.headersSent) {
+        res.status(502).send("Error al conectar con el proveedor de autenticación.");
+      }
+    }
+  };
 }
 
 export function createApp(deps: AppDependencies): Express {
-  const { config, db, storage, authorizer } = deps;
+  const { config, db, storage, authorizer, authProxyFetcher } = deps;
   const app = express();
 
   app.set("trust proxy", 1);
   app.disable("x-powered-by");
+
+  app.use((req, res, next) => {
+    res.setHeader("X-Content-Type-Options", "nosniff");
+    const isAuthFramePath = req.path.startsWith("/__/auth/") || req.path.startsWith("/__/firebase/");
+    res.setHeader("X-Frame-Options", isAuthFramePath ? "SAMEORIGIN" : "DENY");
+    res.setHeader("Referrer-Policy", "no-referrer");
+    next();
+  });
+
+  // Same-origin Firebase Auth proxy for Safari / iOS (eliminates cross-domain ITP redirect loops)
+  const firebaseAuthProxy = createFirebaseAuthProxyHandler(
+    config.firebaseWeb.authDomain,
+    authProxyFetcher || fetch
+  );
+  app.use("/__/auth", firebaseAuthProxy);
+  app.use("/__/firebase", firebaseAuthProxy);
 
   app.use(
     cors({
@@ -47,14 +148,7 @@ export function createApp(deps: AppDependencies): Express {
     })
   );
 
-  app.use((_req, res, next) => {
-    res.setHeader("X-Content-Type-Options", "nosniff");
-    res.setHeader("X-Frame-Options", "DENY");
-    res.setHeader("Referrer-Policy", "no-referrer");
-    next();
-  });
-
-  app.use(express.json({ limit: "1mb" }));
+  app.use(express.json({ limit: "22mb" }));
   app.use(express.urlencoded({ extended: false }));
 
   // Healthcheck (/health is not reserved by Cloud Run GFE; keep /healthz for local probes)
@@ -172,13 +266,19 @@ export function createApp(deps: AppDependencies): Express {
   app.get("/mcp", bearerAuth, methodNotAllowed);
   app.delete("/mcp", bearerAuth, methodNotAllowed);
 
-  // Signed temporary download endpoint for CxC PDF reports requested via MCP
+  // Signed temporary download endpoints for PDFs requested via MCP
   const reportDownloadLimiter = createRateLimiter({
     windowMs: 60_000,
     maxRequests: 30,
   });
 
-  app.get("/reports/cxc-pdf", reportDownloadLimiter, async (req: Request, res: Response) => {
+  const handleSignedPdfDownload = async <TPayload extends { uid: string; companyId: string }>(
+    req: Request,
+    res: Response,
+    verifyToken: (token: string) => Promise<TPayload>,
+    buildPdf: (payload: TPayload, actorEmail: string) => Promise<{ buffer: Buffer; fileName: string }>,
+    deniedEvent: string
+  ) => {
     const token = String(req.query.token || "").trim();
     if (!token) {
       res.status(400).json({ error: "missing_token", message: "Token de descarga requerido." });
@@ -186,27 +286,14 @@ export function createApp(deps: AppDependencies): Express {
     }
 
     try {
-      const payload = await verifyCxCPdfDownloadToken(config, token);
+      const payload = await verifyToken(token);
       const profile = await authorizer.revalidateUid(payload.uid);
       if (profile.companyId !== payload.companyId) {
         res.status(403).json({ error: "forbidden", message: "Empresa no autorizada." });
         return;
       }
 
-      const { buffer, fileName, reportData } = await generateAccountsReceivablePdf(
-        db,
-        payload.companyId,
-        payload.filters
-      );
-
-      logEvent("INFO", "cxc_pdf_downloaded", {
-        uid: profile.uid,
-        email: profile.email,
-        companyId: payload.companyId,
-        clientsCount: reportData.clientGroups.length,
-        totalCuentasCobrar: reportData.kpis.totalCuentasCobrar,
-      });
-
+      const { buffer, fileName } = await buildPdf(payload, profile.email);
       res.setHeader("Content-Type", "application/pdf");
       res.setHeader("Content-Disposition", `attachment; filename="${fileName}"`);
       res.setHeader("Cache-Control", "no-store");
@@ -214,10 +301,58 @@ export function createApp(deps: AppDependencies): Express {
       res.send(buffer);
     } catch (err) {
       const msg = err instanceof Error ? err.message : "Token inválido o expirado.";
-      logEvent("WARNING", "cxc_pdf_download_denied", { error: msg });
+      logEvent("WARNING", deniedEvent, { error: msg });
       res.status(401).json({ error: "invalid_download_token", message: msg });
     }
-  });
+  };
+
+  app.get("/reports/cxc-pdf", reportDownloadLimiter, (req: Request, res: Response) =>
+    handleSignedPdfDownload(
+      req,
+      res,
+      (token) => verifyCxCPdfDownloadToken(config, token),
+      async (payload, email) => {
+        const { buffer, fileName, reportData } = await generateAccountsReceivablePdf(
+          db,
+          payload.companyId,
+          payload.filters
+        );
+        logEvent("INFO", "cxc_pdf_downloaded", {
+          uid: payload.uid,
+          email,
+          companyId: payload.companyId,
+          clientsCount: reportData.clientGroups.length,
+          totalCuentasCobrar: reportData.kpis.totalCuentasCobrar,
+        });
+        return { buffer, fileName };
+      },
+      "cxc_pdf_download_denied"
+    )
+  );
+
+  app.get("/reports/document-pdf", reportDownloadLimiter, (req: Request, res: Response) =>
+    handleSignedPdfDownload(
+      req,
+      res,
+      (token) => verifySalesDocPdfDownloadToken(config, token),
+      async (payload, email) => {
+        const { buffer, fileName, document } = await generateSalesDocumentPdf(db, payload.companyId, {
+          documentType: payload.documentType,
+          documentId: payload.documentId,
+        });
+        logEvent("INFO", "sales_doc_pdf_downloaded", {
+          uid: payload.uid,
+          email,
+          companyId: payload.companyId,
+          documentType: payload.documentType,
+          documentId: document.id,
+          documentNumber: document.documentNumber,
+        });
+        return { buffer, fileName };
+      },
+      "sales_doc_pdf_download_denied"
+    )
+  );
 
   return app;
 }

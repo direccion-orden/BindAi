@@ -438,7 +438,8 @@ describe("EODC Intelligence MCP Server (OAuth 2.1 PKCE + 10 Streamable HTTP Tool
     await client.connect(transport);
 
     const listed = await client.listTools();
-    assert.equal(listed.tools.length, 21);
+    assert.equal(listed.tools.length, 22);
+    assert.ok(listed.tools.some((t) => t.name === "export_sales_document_pdf"));
     const writeToolNames = new Set([
       "create_sales_order",
       "update_sales_order",
@@ -509,5 +510,143 @@ describe("EODC Intelligence MCP Server (OAuth 2.1 PKCE + 10 Streamable HTTP Tool
     assert.equal(cxpDetail.data.matchedProviders.length, 1);
 
     await client.close();
+  });
+
+  it("supports client_secret_basic on /oauth/token and proxies /__/auth/* with SAMEORIGIN & same-origin authDomain", async () => {
+    const asMetaRes = await fetch(`${baseUrl}/.well-known/oauth-authorization-server`);
+    assert.equal(asMetaRes.status, 200);
+    const asMeta = (await asMetaRes.json()) as { token_endpoint_auth_methods_supported?: string[] };
+    assert.ok(asMeta.token_endpoint_auth_methods_supported?.includes("client_secret_basic"));
+
+    // Register Muse-like client and complete code -> token using Authorization: Basic
+    const redirectUri = "https://agent.meta.ai/api/hatch/oauth/callback";
+    const regRes = await fetch(`${baseUrl}/oauth/register`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        client_name: "Muse",
+        redirect_uris: [redirectUri],
+        token_endpoint_auth_method: "client_secret_basic",
+      }),
+    });
+    assert.equal(regRes.status, 201);
+    const { client_id: clientId } = (await regRes.json()) as { client_id: string };
+
+    const codeVerifier = crypto.randomBytes(48).toString("base64url");
+    const codeChallenge = crypto.createHash("sha256").update(codeVerifier, "ascii").digest("base64url");
+
+    const cbRes = await fetch(`${baseUrl}/oauth/authorize/callback`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        id_token: "valid-eodc-token",
+        client_id: clientId,
+        redirect_uri: redirectUri,
+        response_type: "code",
+        state: "muse-state",
+        code_challenge: codeChallenge,
+        code_challenge_method: "S256",
+        scope: "mcp:tools erp:read",
+      }),
+    });
+    assert.equal(cbRes.status, 200);
+    const { redirect_to: redirectTo } = (await cbRes.json()) as { redirect_to: string };
+    const code = new URL(redirectTo).searchParams.get("code") || "";
+    assert.ok(code);
+
+    const basicCreds = Buffer.from(`${encodeURIComponent(clientId)}:`, "utf8").toString("base64");
+    const tokRes = await fetch(`${baseUrl}/oauth/token`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/x-www-form-urlencoded",
+        Authorization: `Basic ${basicCreds}`,
+      },
+      body: new URLSearchParams({
+        grant_type: "authorization_code",
+        code,
+        redirect_uri: redirectUri,
+        code_verifier: codeVerifier,
+      }).toString(),
+    });
+    assert.equal(tokRes.status, 200);
+    const tokJson = (await tokRes.json()) as { access_token?: string };
+    assert.ok(tokJson.access_token);
+
+    // Separate HTTPS-configured app verifies same-origin authDomain & /__/auth/* proxy
+    const proxyCalls: string[] = [];
+    const httpsCfg: ServerConfig = {
+      port: 0,
+      baseUrl: "https://eodc-intelligence-mcp-test.a.run.app",
+      oauthSigningSecret: "test-secret-0123456789abcdef0123456789abcdef",
+      allowedEmailDomain: "ordendelascosas.com",
+      allowedCompanyIds: [COMPANY_ID],
+      enableSalesOrderWrite: true,
+      salesOrderWriteAllowedEmails: [],
+      salesOrderWriteAllowedRoles: [],
+      enablePaymentEvidenceWrite: true,
+      paymentEvidenceWriteAllowedEmails: [],
+      enableBankReconciliationWrite: true,
+      bankReconciliationWriteAllowedEmails: [],
+      bankReconciliationWriteAllowedRoles: [],
+      firebaseStorageBucket: "test-bucket.firebasestorage.app",
+      firebaseWeb: { apiKey: "fake-key", authDomain: "bind-ai-6f1fc.firebaseapp.com", projectId: "bind-ai-6f1fc" },
+      accessTokenTtlSeconds: 3600,
+      refreshTokenTtlSeconds: 86400,
+      authCodeTtlSeconds: 300,
+    };
+    const proxyApp = createApp({
+      config: httpsCfg,
+      db: createMockFirestore(),
+      authorizer: {
+        verifyFirebaseIdToken: async () => ({
+          uid: "uid-1",
+          email: "direccion@ordendelascosas.com",
+          companyId: COMPANY_ID,
+          role: "admin",
+        }),
+        revalidateUid: async () => ({
+          uid: "uid-1",
+          email: "direccion@ordendelascosas.com",
+          companyId: COMPANY_ID,
+          role: "admin",
+        }),
+      },
+      authProxyFetcher: (async (url: string | URL) => {
+        proxyCalls.push(String(url));
+        return new Response("<html>iframe ok</html>", {
+          status: 200,
+          headers: { "content-type": "text/html; charset=utf-8", "x-frame-options": "ALLOWALL" },
+        });
+      }) as typeof fetch,
+    });
+
+    const proxyServer = proxyApp.listen(0, "127.0.0.1");
+    await new Promise<void>((r) => proxyServer.once("listening", () => r()));
+    try {
+      const proxyPort = (proxyServer.address() as AddressInfo).port;
+      const proxyBase = `http://127.0.0.1:${proxyPort}`;
+
+      const iframeRes = await fetch(`${proxyBase}/__/auth/iframe?apiKey=fake-key`);
+      assert.equal(iframeRes.status, 200);
+      assert.equal(iframeRes.headers.get("x-frame-options"), "SAMEORIGIN");
+      assert.equal(await iframeRes.text(), "<html>iframe ok</html>");
+      assert.equal(proxyCalls[0], "https://bind-ai-6f1fc.firebaseapp.com/__/auth/iframe?apiKey=fake-key");
+
+      // Register against httpsCfg (issuer matches httpsCfg.baseUrl) and inspect HTML authDomain
+      const r2 = await fetch(`${proxyBase}/oauth/register`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ client_name: "Muse", redirect_uris: [redirectUri] }),
+      });
+      const { client_id: cid2 } = (await r2.json()) as { client_id: string };
+      const authPage = await fetch(
+        `${proxyBase}/oauth/authorize?response_type=code&client_id=${encodeURIComponent(cid2)}&redirect_uri=${encodeURIComponent(redirectUri)}&code_challenge=${codeChallenge}&code_challenge_method=S256`
+      );
+      assert.equal(authPage.status, 200);
+      const html = await authPage.text();
+      assert.match(html, /"authDomain":"eodc-intelligence-mcp-test\.a\.run\.app"/);
+    } finally {
+      await new Promise<void>((resolve, reject) => proxyServer.close((e) => (e ? reject(e) : resolve())));
+    }
   });
 });

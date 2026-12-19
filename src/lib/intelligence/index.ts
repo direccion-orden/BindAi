@@ -118,6 +118,16 @@ export {
 } from "./accountsReceivablePdf";
 
 export {
+  generateSalesDocumentPdf,
+  renderSalesDocumentPdfBuffer,
+  resolveSalesDocumentForPdf,
+  type GeneratedSalesDocPdfResult,
+  type ResolvedSalesPdfDocument,
+  type ResolvedSalesPdfItem,
+  type SalesPdfDocumentType,
+} from "./salesDocumentPdf";
+
+export {
   computeAccountsPayableSummary,
   computeProviderPayableDetail,
   getAccountsPayableSummary,

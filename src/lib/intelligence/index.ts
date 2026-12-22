@@ -207,3 +207,16 @@ export {
   type RegisterExpenseFromTransferRuntimeOptions,
   type TransferActor,
 } from "./transferExpenses";
+
+export {
+  listAccountingCatalogs,
+  updateExpenseClassification,
+  type AccountingCatalogAccountRow,
+  type ClassificationActor,
+  type CostCenterCatalogRow,
+  type ListAccountingCatalogsData,
+  type ListAccountingCatalogsOptions,
+  type LocationCatalogRow,
+  type UpdateExpenseClassificationData,
+  type UpdateExpenseClassificationInput,
+} from "./expenseClassification";

@@ -17,6 +17,7 @@ import {
   getSalesBreakdown,
   getSalesOrder,
   getSalesSummary,
+  listAccountingCatalogs,
   listBankAccounts,
   listBankTransactions,
   listExpensesAndCosts,
@@ -26,6 +27,7 @@ import {
   resolveSalesDocumentForPdf,
   searchOrderCatalog,
   unreconcileBankTransactionServer,
+  updateExpenseClassification,
   updateSalesOrder,
   type EvidenceStorageLike,
   type IntelligenceResult,
@@ -1296,6 +1298,108 @@ export function createEodcMcpServer(db: Firestore, options: McpServerOptions = {
             fetcher: options.evidenceFetcher,
           }
         )
+      )
+  );
+
+  // 23. list_accounting_catalogs
+  server.registerTool(
+    "list_accounting_catalogs",
+    {
+      title: "Listar Catálogo de Cuentas Contables y Centros de Costos",
+      description:
+        "Lista las cuentas contables operativas (accounts), centros de costos (cost_centers con su clasificación P&L) y sucursales (locations) de la empresa para consultar IDs, códigos y nombres antes de crear o reclasificar un gasto.",
+      inputSchema: {
+        accountScope: z
+          .enum(["all", "egresos"])
+          .optional()
+          .describe("'egresos' filtra cuentas de Gastos/Costos (5xx/6xx/7xx) o 'all' para todas las cuentas operativas (defecto 'all')."),
+        search: z
+          .string()
+          .max(120)
+          .optional()
+          .describe("Filtro opcional por código o nombre de cuenta contable o centro de costos."),
+      },
+      annotations: READ_ONLY_ANNOTATIONS,
+    },
+    async (args, extra) =>
+      withAudit("list_accounting_catalogs", args, extra.authInfo, ({ companyId }) =>
+        listAccountingCatalogs(db, companyId, args)
+      )
+  );
+
+  // 24. update_expense_classification
+  server.registerTool(
+    "update_expense_classification",
+    {
+      title: "Actualizar Cuenta Contable y Centro de Costos de Gasto",
+      description:
+        "Actualiza la cuenta contable y/o centro de costos (y sucursal opcional) de un gasto o CFDI existente en expenses o expenses_inbox (por ID, folio GAS-XXXXX, satInvoiceId o UUID). Sincroniza ambas colecciones, ajusta pólizas contables activas y saldos en accounts si ya estaba contabilizado, y opcionalmente guarda la regla de clasificación del proveedor.",
+      inputSchema: {
+        expenseId: z
+          .string()
+          .optional()
+          .describe("ID del gasto en expenses (o en expenses_inbox si aplica)."),
+        documentNumber: z
+          .string()
+          .optional()
+          .describe("Folio legible del gasto o factura SAT (ej. 'GAS-00012' o 'F-9021')."),
+        satInvoiceId: z
+          .string()
+          .optional()
+          .describe("ID del documento CFDI en expenses_inbox (opcional)."),
+        invoiceUuid: z
+          .string()
+          .optional()
+          .describe("UUID fiscal SAT del gasto/CFDI (opcional)."),
+        collection: z
+          .enum(["expenses", "expenses_inbox"])
+          .optional()
+          .describe("Colección explícita si hay duda entre expenses y expenses_inbox."),
+        accountingAccountId: z
+          .string()
+          .optional()
+          .describe("ID de la nueva cuenta contable obtenida de list_accounting_catalogs."),
+        accountingAccountCode: z
+          .string()
+          .optional()
+          .describe("Código de la nueva cuenta contable (ej. '602.01')."),
+        accountingAccountName: z
+          .string()
+          .optional()
+          .describe("Nombre exacto o único de la nueva cuenta contable."),
+        costCenterId: z
+          .string()
+          .nullable()
+          .optional()
+          .describe("ID del nuevo centro de costos (envía null para quitarlo)."),
+        costCenterCode: z
+          .string()
+          .optional()
+          .describe("Código del nuevo centro de costos."),
+        costCenterName: z
+          .string()
+          .optional()
+          .describe("Nombre exacto o único del nuevo centro de costos."),
+        locationId: z.string().optional().describe("ID de sucursal opcional."),
+        locationName: z.string().optional().describe("Nombre de sucursal opcional."),
+        updateAllItems: z
+          .boolean()
+          .optional()
+          .describe("Si true (defecto), actualiza también accountId/costCenterId en las partidas del gasto."),
+        learnRule: z
+          .boolean()
+          .optional()
+          .describe("Si true (defecto), guarda esta clasificación como regla aprendida del proveedor."),
+        dryRun: z
+          .boolean()
+          .optional()
+          .describe("Si true, previsualiza el gasto, pólizas y saldos que cambiarían sin escribir en Firestore."),
+      },
+      annotations: ORDER_WRITE_ANNOTATIONS,
+    },
+    async (args, extra) =>
+      withWriteAudit("update_expense_classification", args, extra.authInfo, reconciliationWritePolicy(), (ctx) =>
+        updateExpenseClassification(db, ctx.companyId, args, { uid: ctx.uid, email: ctx.email })
       )
   );
 

@@ -12,6 +12,10 @@ import { getLocalDateString } from "@/lib/utils";
 import { useAuth } from "@/context/AuthContext";
 import { CheckCircle2, AlertCircle, Landmark, Camera, ExternalLink } from "lucide-react";
 import { PaymentEvidencePickerModal } from "@/components/evidencias-pago/PaymentEvidencePickerModal";
+import {
+  cancelAnticipoApplicationFromModal,
+  updateAnticipoApplicationFromModal,
+} from "@/lib/services/paymentOperations";
 
 interface DetalleAnticipoModalProps {
   anticipo: any;
@@ -291,78 +295,40 @@ export function DetalleAnticipoModal({ anticipo, isOpen, onOpenChange }: Detalle
   const handleCancelApplication = async (appIndex: number) => {
     const appToCancel = anticipo.applications[appIndex];
     if (appToCancel.erpDocumentType !== "Order") {
-      if (!confirm("IMPORTANTE: Al cancelar esta aplicación revertiremos el saldo localmente para que puedas reasignarlo, pero deberás cancelarlo manualmente en Bind ERP ya que no hay integración de reversión automática. ¿Deseas continuar?")) {
+      if (!confirm("Al cancelar esta aplicación se cancelará el pago ligado en el ERP, se recalculará el saldo del documento destino y se liberará el saldo en este anticipo. ¿Deseas continuar?")) {
         return;
       }
     } else {
-      if (!confirm("¿Deseas cancelar esta aplicación a Pedido ciego?")) return;
+      if (!confirm("¿Deseas cancelar esta aplicación a Pedido? Se cancelará el pago ligado y regresará el saldo al anticipo.")) return;
     }
     if (!companyId) return;
 
     setIsUpdatingStatus(true);
     try {
-      const newApps = [...anticipo.applications];
-      newApps.splice(appIndex, 1);
-      
-      const revertedBalance = anticipo.balance + appToCancel.amount;
-      const newStatus = revertedBalance === anticipo.amount ? "pending" : "partially_applied";
-
-      await updateDoc(doc(db, "companies", companyId, "anticipos", anticipo.id), {
-        applications: newApps,
-        balance: revertedBalance,
-        status: newStatus,
-        updatedAt: new Date()
-      });
-    } catch(err) {
+      await cancelAnticipoApplicationFromModal(companyId, anticipo.id, appIndex);
+    } catch (err: any) {
       console.error(err);
-      alert("Ocurrió un error al cancelar la aplicación");
+      alert(err?.message || "Ocurrió un error al cancelar la aplicación");
     } finally {
       setIsUpdatingStatus(false);
     }
   };
 
   const handleEditAppSave = async (appIndex: number) => {
-    const appToEdit = anticipo.applications[appIndex];
     const newAmount = parseFloat(editingAppAmount);
 
     if (isNaN(newAmount) || newAmount <= 0) {
       alert("Monto inválido"); return;
     }
-
-    const maxAvailable = anticipo.balance + appToEdit.amount;
-    if (newAmount > maxAvailable) {
-      alert(`La aplicación no puede exceder el fondo disponible máximo ($${maxAvailable.toLocaleString('es-MX', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}).`);
-      return;
-    }
-
-    if (appToEdit.erpDocumentType !== "Order") {
-      if (!confirm(`IMPORTANTE: Modificaremos el saldo localmente de $${appToEdit.amount.toLocaleString('es-MX', { minimumFractionDigits: 2, maximumFractionDigits: 2 })} a $${newAmount.toLocaleString('es-MX', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}. Deberás cuadrar y ajustar este nuevo monto manualmente en Bind ERP tú mismo. ¿Deseas continuar?`)) {
-        return;
-      }
-    }
     if (!companyId) return;
 
     setIsUpdatingStatus(true);
     try {
-      const delta = newAmount - appToEdit.amount;
-      const newBalance = anticipo.balance - delta;
-      
-      const newApps = [...anticipo.applications];
-      newApps[appIndex].amount = newAmount;
-
-      const newStatus = newBalance <= 0 ? "applied" : "partially_applied";
-
-      await updateDoc(doc(db, "companies", companyId, "anticipos", anticipo.id), {
-        applications: newApps,
-        balance: newBalance,
-        status: newStatus,
-        updatedAt: new Date()
-      });
-
+      await updateAnticipoApplicationFromModal(companyId, anticipo.id, appIndex, newAmount);
       setEditingAppIndex(null);
-    } catch(err) {
+    } catch (err: any) {
       console.error(err);
-      alert("Error al actualizar la aplicación");
+      alert(err?.message || "Error al actualizar la aplicación");
     } finally {
       setIsUpdatingStatus(false);
     }

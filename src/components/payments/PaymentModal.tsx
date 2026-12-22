@@ -6,6 +6,15 @@ import { getLocalDateString } from "@/lib/utils";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { UNIFIED_PAYMENT_METHODS } from "@/lib/constants/paymentMethods";
+import {
+  getLiveDocumentPaymentSummary,
+  recalculateDocumentPaidAndStatus,
+} from "@/lib/services/paymentOperations";
+import {
+  computeEffectivePaidAmount,
+  roundMoney2,
+  validatePaymentCap,
+} from "@/lib/utils/paymentGuards";
 
 interface PaymentModalProps {
   isOpen: boolean;
@@ -77,9 +86,37 @@ export function PaymentModal({ isOpen, onClose, document, documentType, companyI
 
     setLoading(true);
     try {
+      // 0. Live validation against Firestore active payments before creating journal/payment records
+      const liveDocRef = doc(db, "companies", companyId, collectionName, document.id);
+      const [liveDocSnap, liveSummary] = await Promise.all([
+        getDoc(liveDocRef),
+        getLiveDocumentPaymentSummary(companyId, document.id),
+      ]);
+      if (!liveDocSnap.exists()) {
+        throw new Error("El documento ya no existe.");
+      }
+      const liveDocData = liveDocSnap.data();
+      const livePaid = computeEffectivePaidAmount({
+        paymentsForDocument: liveSummary.activeDocs.map((d) => d.data),
+        storedPaidAmount: liveDocData.paidAmount,
+      });
+      const capCheck = validatePaymentCap({
+        totalAmount: liveDocData.totalAmount,
+        activePaidSum: livePaid,
+        newAmount: amount,
+        documentStatus: liveDocData.status,
+        documentLabel:
+          liveDocData.orderNumber || liveDocData.remissionNumber || liveDocData.invoiceNumber || document.id,
+      });
+      if (!capCheck.valid) {
+        alert(capCheck.error);
+        setLoading(false);
+        return;
+      }
+
       // 1. Create payment record
       const paymentData: any = {
-        amount,
+        amount: roundMoney2(amount),
         date,
         method,
         reference,
@@ -173,76 +210,30 @@ export function PaymentModal({ isOpen, onClose, document, documentType, companyI
         }
       }
 
-      // 2. Update document paidAmount
-      const docRef = doc(db, "companies", companyId, collectionName, document.id);
-      
-      const newPaidAmount = paidAmount + amount;
-      const updates: any = {
-        paidAmount: increment(amount),
-        updatedAt: new Date().toISOString()
-      };
+      // 2. Recalculate document paidAmount and status from live active payments
+      await recalculateDocumentPaidAndStatus(companyId, document.id, documentType);
 
-      // Optional: Update status if fully paid
-      if (newPaidAmount >= totalAmount - 0.01) {
-        if (documentType === "factura" || documentType === "remision" || documentType === "pedido") {
-          if (
-            document.status !== "cancelada" && 
-            document.status !== "cancelado" && 
-            document.status !== "facturada" && 
-            document.status !== "facturado" &&
-            document.status !== "remisionado" &&
-            document.status !== "surtido"
-          ) {
-            updates.status = documentType === "pedido" ? "pagado" : "pagada";
-          }
-        }
-      }
-
-      await updateDoc(docRef, updates);
-
-      // 3. Propagate to linked documents if it's a pedido
+      // 3. Synchronize linked documents if applicable
       if (documentType === "pedido") {
         if (document.remissionId) {
           try {
-            const remRef = doc(db, "companies", companyId, "remisiones", document.remissionId);
-            const remSnap = await getDoc(remRef);
-            if (remSnap.exists()) {
-              const remData = remSnap.data();
-              const remPaid = (remData.paidAmount || 0) + amount;
-              const remUpdates: any = {
-                paidAmount: increment(amount),
-                updatedAt: new Date().toISOString()
-              };
-              if (remPaid >= (remData.totalAmount || 0) - 0.01) {
-                remUpdates.status = "pagada";
-              }
-              await updateDoc(remRef, remUpdates);
-              console.log("Pago propagado a remisión:", document.remissionId);
-            }
+            await recalculateDocumentPaidAndStatus(companyId, document.remissionId, "remision");
           } catch (err) {
             console.error("Error propagating payment to remission:", err);
           }
         }
         if (document.invoiceId) {
           try {
-            const invRef = doc(db, "companies", companyId, "facturas", document.invoiceId);
-            const invSnap = await getDoc(invRef);
-            if (invSnap.exists()) {
-              const invData = invSnap.data();
-              const invPaid = (invData.paidAmount || 0) + amount;
-              const invUpdates: any = {
-                paidAmount: increment(amount),
-                updatedAt: new Date().toISOString()
-              };
-              if (invPaid >= (invData.totalAmount || 0) - 0.01) {
-                invUpdates.status = "timbrada"; // Or keep as is if it's already timbrada
-              }
-              await updateDoc(invRef, invUpdates);
-              console.log("Pago propagado a factura:", document.invoiceId);
-            }
+            await recalculateDocumentPaidAndStatus(companyId, document.invoiceId, "factura");
           } catch (err) {
             console.error("Error propagating payment to invoice:", err);
           }
+        }
+      } else if (liveDocData.orderId) {
+        try {
+          await recalculateDocumentPaidAndStatus(companyId, String(liveDocData.orderId), "pedido");
+        } catch (err) {
+          console.error("Error updating linked order on payment save:", err);
         }
       }
 
@@ -251,9 +242,9 @@ export function PaymentModal({ isOpen, onClose, document, documentType, companyI
       // Reload page to reflect changes
       window.location.reload();
       
-    } catch (error) {
+    } catch (error: any) {
       console.error("Error al registrar pago:", error);
-      alert("Error al registrar el pago.");
+      alert(error?.message || "Error al registrar el pago.");
     } finally {
       setLoading(false);
     }

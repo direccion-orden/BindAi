@@ -1,11 +1,21 @@
 import React, { useState, useEffect } from "react";
-import { collection, query, getDocs, addDoc, updateDoc, doc, increment, where, onSnapshot } from "firebase/firestore";
+import { collection, query, getDocs, addDoc, updateDoc, doc, getDoc, increment, where, onSnapshot } from "firebase/firestore";
 import { db } from "@/lib/firebase/client";
 import { Loader2, DollarSign, Calendar, CreditCard, FileText, Search, BookOpen } from "lucide-react";
 import { getLocalDateString } from "@/lib/utils";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { UNIFIED_PAYMENT_METHODS } from "@/lib/constants/paymentMethods";
+import {
+  getLiveDocumentPaymentSummary,
+  recalculateDocumentPaidAndStatus,
+} from "@/lib/services/paymentOperations";
+import {
+  computeEffectivePaidAmount,
+  isCancelledStatus,
+  roundMoney2,
+  validatePaymentCap,
+} from "@/lib/utils/paymentGuards";
 
 interface NewIncomeModalProps {
   isOpen: boolean;
@@ -102,15 +112,35 @@ export function NewIncomeModal({ isOpen, onClose, companyId }: NewIncomeModalPro
           collection(db, "companies", companyId, collectionName),
           where("clientId", "==", selectedClientId)
         );
-        const snap = await getDocs(q);
-        
-        let docsData = snap.docs.map(doc => ({ id: doc.id, ...doc.data() }));
-        
+        const [snap, paymentsSnap] = await Promise.all([
+          getDocs(q),
+          getDocs(query(collection(db, "companies", companyId, "payments"), where("clientId", "==", selectedClientId))),
+        ]);
+
+        const paymentsByDocId = new Map<string, Array<Record<string, any>>>();
+        paymentsSnap.docs.forEach((pDoc) => {
+          const pData = pDoc.data();
+          const dId = String(pData.documentId || "").trim();
+          if (!dId) return;
+          const list = paymentsByDocId.get(dId) || [];
+          list.push(pData);
+          paymentsByDocId.set(dId, list);
+        });
+
+        let docsData = snap.docs.map(doc => {
+          const data = doc.data();
+          const effectivePaid = computeEffectivePaidAmount({
+            paymentsForDocument: paymentsByDocId.get(doc.id) || [],
+            storedPaidAmount: data.paidAmount,
+          });
+          return { id: doc.id, ...data, paidAmount: effectivePaid };
+        });
+
         // Filter out canceled and fully paid
         docsData = docsData.filter((d: any) => {
-          if (d.status === "cancelado" || d.status === "cancelada") return false;
-          const total = d.totalAmount || 0;
-          const paid = d.paidAmount || 0;
+          if (isCancelledStatus(d.status)) return false;
+          const total = roundMoney2(d.totalAmount);
+          const paid = roundMoney2(d.paidAmount);
           return total - paid > 0.01;
         });
 
@@ -171,9 +201,37 @@ export function NewIncomeModal({ isOpen, onClose, companyId }: NewIncomeModalPro
       else if (documentType === "remision") collectionName = "remisiones";
       else if (documentType === "factura") collectionName = "facturas";
 
+      // 0. Live validation against Firestore active payments before creating journal/payment records
+      const liveDocRef = doc(db, "companies", companyId, collectionName, selectedDoc.id);
+      const [liveDocSnap, liveSummary] = await Promise.all([
+        getDoc(liveDocRef),
+        getLiveDocumentPaymentSummary(companyId, selectedDoc.id),
+      ]);
+      if (!liveDocSnap.exists()) {
+        throw new Error("El documento seleccionado ya no existe.");
+      }
+      const liveDocData = liveDocSnap.data();
+      const livePaid = computeEffectivePaidAmount({
+        paymentsForDocument: liveSummary.activeDocs.map((d) => d.data),
+        storedPaidAmount: liveDocData.paidAmount,
+      });
+      const capCheck = validatePaymentCap({
+        totalAmount: liveDocData.totalAmount,
+        activePaidSum: livePaid,
+        newAmount: amount,
+        documentStatus: liveDocData.status,
+        documentLabel:
+          liveDocData.orderNumber || liveDocData.remissionNumber || liveDocData.invoiceNumber || selectedDoc.id,
+      });
+      if (!capCheck.valid) {
+        alert(capCheck.error);
+        setLoading(false);
+        return;
+      }
+
       // 1. Create payment record
-      const paymentData = {
-        amount,
+      const paymentData: Record<string, any> = {
+        amount: roundMoney2(amount),
         date,
         method,
         reference,
@@ -187,6 +245,11 @@ export function NewIncomeModal({ isOpen, onClose, companyId }: NewIncomeModalPro
         bankAccountId,
         createdAt: new Date().toISOString()
       };
+      if (documentType === "pedido") {
+        paymentData.orderId = selectedDoc.id;
+      } else if (liveDocData.orderId) {
+        paymentData.orderId = liveDocData.orderId;
+      }
 
       const paymentRef = await addDoc(collection(db, "companies", companyId, "payments"), paymentData);
 
@@ -259,31 +322,19 @@ export function NewIncomeModal({ isOpen, onClose, companyId }: NewIncomeModalPro
         }
       }
 
-      // 2. Update document paidAmount
-      const docRef = doc(db, "companies", companyId, collectionName, selectedDoc.id);
-      
-      const newPaidAmount = (selectedDoc.paidAmount || 0) + amount;
-      const updates: any = {
-        paidAmount: increment(amount)
-      };
-
-      if (newPaidAmount >= (selectedDoc.totalAmount || 0) - 0.01) {
-        if (documentType === "factura" || documentType === "remision") {
-          if (selectedDoc.status !== "cancelada" && selectedDoc.status !== "cancelado") {
-            updates.status = "pagada";
-          }
-        }
+      // 2. Recalculate document paidAmount & status from live active payments
+      await recalculateDocumentPaidAndStatus(companyId, selectedDoc.id, documentType);
+      if (documentType !== "pedido" && liveDocData.orderId) {
+        await recalculateDocumentPaidAndStatus(companyId, String(liveDocData.orderId), "pedido");
       }
-
-      await updateDoc(docRef, updates);
 
       alert("Pago registrado exitosamente.");
       onClose();
       // En la pagina de ingresos, el onSnapshot actualizará la tabla
       
-    } catch (error) {
+    } catch (error: any) {
       console.error("Error al registrar pago:", error);
-      alert("Error al registrar el pago.");
+      alert(error?.message || "Error al registrar el pago.");
     } finally {
       setLoading(false);
     }

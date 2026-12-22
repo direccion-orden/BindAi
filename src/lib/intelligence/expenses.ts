@@ -39,6 +39,10 @@ export interface ExpenseRecordRow {
   vendorName: string;
   vendorRfc?: string;
   concept: string;
+  accountId: string | null;
+  accountCode: string | null;
+  accountName: string | null;
+  costCenterId: string | null;
   costCenterName: string;
   pnlClassification: PnlClassification;
   locationName: string;
@@ -187,6 +191,10 @@ export function computeExpensesAndCostsList(
       vendorName,
       vendorRfc,
       concept: String(doc.concept || doc.description || "Sin concepto"),
+      accountId: typeof doc.accountId === "string" && doc.accountId ? doc.accountId : null,
+      accountCode: typeof doc.accountCode === "string" && doc.accountCode ? doc.accountCode : null,
+      accountName: typeof doc.accountName === "string" && doc.accountName ? doc.accountName : null,
+      costCenterId: typeof doc.costCenterId === "string" && doc.costCenterId ? doc.costCenterId : null,
       costCenterName,
       pnlClassification: classification,
       locationName:

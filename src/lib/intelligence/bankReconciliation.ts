@@ -26,6 +26,11 @@ import {
   fetchCompanyCollection,
   type RawRecord,
 } from "./firestoreLoader";
+import {
+  adjustDocNumericField,
+  allocateNextAdminSequence,
+  findVatInputAccount,
+} from "./expenseLedgerHelpers";
 import { normalizeText, roundMoney, toNumber } from "./normalize";
 import type { IntelligenceResult, PeriodFilter } from "./types";
 
@@ -84,45 +89,7 @@ async function allocateNextExpenseSequence(
   db: Firestore,
   companyId: string
 ): Promise<{ formatted: string; number: number }> {
-  const counterRef = db
-    .collection("companies")
-    .doc(companyId)
-    .collection("counters")
-    .doc("sequences");
-
-  return db.runTransaction(async (transaction) => {
-    const snap = await transaction.get(counterRef);
-    const currentVal =
-      snap.exists && snap.data()?.gastos !== undefined ? Number(snap.data()?.gastos || 0) : 0;
-    const nextVal = currentVal + 1;
-    transaction.set(counterRef, { gastos: nextVal }, { merge: true });
-    return {
-      formatted: `GAS-${String(nextVal).padStart(5, "0")}`,
-      number: nextVal,
-    };
-  });
-}
-
-async function adjustDocNumericField(
-  docRef: FirebaseFirestore.DocumentReference,
-  fieldName: string,
-  delta: number
-): Promise<boolean> {
-  if (!Number.isFinite(delta) || delta === 0) return false;
-  const snap = await docRef.get();
-  if (!snap.exists) return false;
-  const current = toNumber(snap.data()?.[fieldName], 0);
-  await docRef.update({
-    [fieldName]: roundMoney(current + delta),
-  });
-  return true;
-}
-
-function findVatInputAccount(accountingAccounts: RawRecord[]): RawRecord | null {
-  const match = accountingAccounts.find(
-    (a) => String(a.code || "").startsWith("118") && toNumber(a.level, 0) >= 2
-  );
-  return match || null;
+  return allocateNextAdminSequence(db, companyId, "gastos");
 }
 
 function getTxIsoDate(tx: RawRecord): string {
@@ -3070,11 +3037,13 @@ export async function unreconcileBankTransactionServer(
     const expSnap = await expRef.get();
     if (expSnap.exists) {
       const expData = expSnap.data() || {};
-      const isProv = Boolean(
-        expData.isProvisional ||
-          expData.isPendingFiscalInvoice ||
-          (typeof expData.documentNumber === "string" && expData.documentNumber.startsWith("PROV-"))
-      );
+      const isProv =
+        !expData.createdFromTransferReceipt &&
+        Boolean(
+          expData.isProvisional ||
+            expData.isPendingFiscalInvoice ||
+            (typeof expData.documentNumber === "string" && expData.documentNumber.startsWith("PROV-"))
+        );
 
       const linkedIds: string[] = Array.isArray(expData.linkedBankTransactionIds)
         ? expData.linkedBankTransactionIds.map(String)

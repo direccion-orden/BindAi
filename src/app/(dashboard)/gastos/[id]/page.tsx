@@ -8,13 +8,14 @@ import { useRouter } from "next/navigation";
 import { 
   Loader2, ArrowLeft, Receipt, DollarSign, Calendar, CreditCard, BookOpen, 
   FileText, CheckCircle2, AlertCircle, Landmark, User, Building2, Save, X, 
-  Trash2, ShieldCheck, FileCheck, UploadCloud, Sparkles, Check, Search 
+  Trash2, ShieldCheck, FileCheck, UploadCloud, Sparkles, Check, Search, Unlink 
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { SearchableSelect, SearchableSelectItem } from "@/components/ui/searchable-select";
 import { findOrCreateOfficialVendor } from "@/lib/services/vendorSyncService";
 import { findBankAccountingAccount } from "@/lib/services/autoReconcileClientService";
+import { buildExpenseUnlinkUpdates, buildInboxUnlinkUpdates } from "@/lib/utils/expenseXmlUnlink";
 import Link from "next/link";
 
 interface ConceptItem {
@@ -131,6 +132,7 @@ export default function GastoDetallePage({ params: paramsPromise }: { params: Pr
   const [activeFormalizeTab, setActiveFormalizeTab] = useState<"fiscal" | "nondeductible">("fiscal");
   const [formalizeNotes, setFormalizeNotes] = useState("");
   const [formalizing, setFormalizing] = useState(false);
+  const [unlinkingXml, setUnlinkingXml] = useState(false);
   const [formalizeSuccess, setFormalizeSuccess] = useState("");
   const [formalizeError, setFormalizeError] = useState("");
   const xmlFileInputRef = useRef<HTMLInputElement>(null);
@@ -747,6 +749,140 @@ export default function GastoDetallePage({ params: paramsPromise }: { params: Pr
       setFormalizeError(`Error: ${err.message || "No se pudo vincular la factura."}`);
     } finally {
       setFormalizing(false);
+    }
+  };
+
+  const handleUnlinkSatXml = async () => {
+    if (!companyId || !invoice || !isManual) return;
+
+    const hasRealPayment =
+      associatedPayments.length > 0 || Boolean(invoice.paidAmount && invoice.paidAmount > 0.01);
+    const confirmMsg = hasRealPayment
+      ? "¿Deseas desvincular el XML CFDI de este gasto? El gasto volverá a estado pendiente de comprobante fiscal (conservando su pago bancario) y la factura XML quedará libre como Pendiente en el buzón SAT."
+      : "¿Deseas desvincular el XML CFDI de este gasto? El gasto volverá a estado pendiente (provisional) y la factura XML quedará libre como Pendiente en el buzón SAT.";
+
+    if (!window.confirm(confirmMsg)) return;
+
+    setUnlinkingXml(true);
+    setFormalizeError("");
+    setFormalizeSuccess("");
+
+    try {
+      const expRef = doc(db, "companies", companyId, "expenses", invoice.id);
+      const expSnap = await getDoc(expRef);
+      const rawExpData = expSnap.exists() ? expSnap.data() : invoice;
+
+      const outSnap = await getDocs(
+        query(collection(db, "companies", companyId, "outflows"), where("documentId", "==", invoice.id))
+      );
+      const realPaymentsTotal = outSnap.docs.reduce(
+        (sum, d) => sum + (Number(d.data()?.amount) || 0),
+        0
+      );
+
+      const now = new Date().toISOString();
+      const { updates, restoredDocumentNumber, revertedStatus, revertedPaidAmount } =
+        buildExpenseUnlinkUpdates({
+          rawExpense: rawExpData,
+          realPaymentsTotal,
+          actorEmail: user?.email,
+          nowIso: now,
+        });
+
+      const batch = writeBatch(db);
+      batch.update(expRef, updates);
+
+      // Locate and revert all corresponding SAT inbox docs
+      const inboxRefsToRevert = new Map<string, ReturnType<typeof doc>>();
+      const candidateSatIds = new Set<string>();
+      for (const rawId of [rawExpData.satInvoiceId, invoice.satInvoiceId, rawExpData.uuid, invoice.uuid]) {
+        if (typeof rawId === "string" && rawId.trim() && rawId !== "Sin UUID") {
+          const clean = rawId.trim();
+          candidateSatIds.add(clean);
+          candidateSatIds.add(clean.toLowerCase());
+          candidateSatIds.add(clean.toUpperCase());
+        }
+      }
+
+      for (const satCandidateId of candidateSatIds) {
+        const satRef = doc(db, "companies", companyId, "expenses_inbox", satCandidateId);
+        const satSnap = await getDoc(satRef);
+        if (satSnap.exists()) {
+          inboxRefsToRevert.set(satSnap.id, satRef);
+        }
+      }
+
+      const [byLinkedExp, byExpId] = await Promise.all([
+        getDocs(
+          query(
+            collection(db, "companies", companyId, "expenses_inbox"),
+            where("linkedExpenseId", "==", invoice.id)
+          )
+        ),
+        getDocs(
+          query(
+            collection(db, "companies", companyId, "expenses_inbox"),
+            where("expenseId", "==", invoice.id)
+          )
+        ),
+      ]);
+      for (const d of [...byLinkedExp.docs, ...byExpId.docs]) {
+        inboxRefsToRevert.set(d.id, d.ref);
+      }
+
+      const inboxRevertPayload = buildInboxUnlinkUpdates(now);
+      for (const satRef of inboxRefsToRevert.values()) {
+        batch.update(satRef, inboxRevertPayload);
+      }
+
+      await batch.commit();
+
+      const updatedItems = Array.isArray(updates.items) ? (updates.items as any[]) : invoice.items;
+      setInvoice((prev: any) =>
+        prev
+          ? {
+              ...prev,
+              formalizedWithSat: false,
+              isProvisional: true,
+              isPendingFiscalInvoice: true,
+              isNonDeductible: false,
+              satInvoiceId: null,
+              uuid: "Sin UUID",
+              xmlBase64: null,
+              invoiceNumber: restoredDocumentNumber || prev.invoiceNumber || "",
+              status: revertedStatus,
+              paidAmount: revertedPaidAmount,
+              items: updatedItems,
+              reviewNotes: String(updates.reviewNotes || ""),
+            }
+          : prev
+      );
+
+      if (Array.isArray(updatedItems) && updatedItems.length > 0) {
+        setConceptos(
+          updatedItems.map((item: any) => ({
+            claveProdServ: item.accountId || "",
+            noIdentificacion: item.variantTitle || "",
+            cantidad: item.quantity || 1,
+            claveUnidad: "",
+            unidad: item.unidad || "PZA",
+            descripcion: item.productName || "Gasto",
+            valorUnitario: item.unitCost || item.amount || 0,
+            importe: (item.quantity || 1) * (item.unitCost || item.amount || 0),
+          }))
+        );
+      }
+
+      setSelectedInboxId("");
+      setActiveFormalizeTab("fiscal");
+      setFormalizeSuccess(
+        "XML desvinculado correctamente. El gasto volvió a estado pendiente de comprobante fiscal y la factura quedó libre en el buzón SAT."
+      );
+    } catch (err: any) {
+      console.error("Error al desvincular XML:", err);
+      setFormalizeError(`Error al desvincular XML: ${err.message || "Error desconocido"}`);
+    } finally {
+      setUnlinkingXml(false);
     }
   };
 
@@ -1753,26 +1889,44 @@ export default function GastoDetallePage({ params: paramsPromise }: { params: Pr
                   </p>
                 </div>
               </div>
-              {invoice.xmlBase64 && (
+              <div className="flex items-center gap-2 shrink-0 flex-wrap">
+                {invoice.xmlBase64 && (
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="sm"
+                    onClick={() => {
+                      const xmlText = decodeBase64Utf8(invoice.xmlBase64);
+                      const blob = new Blob([xmlText], { type: "text/xml" });
+                      const url = URL.createObjectURL(blob);
+                      const a = document.createElement("a");
+                      a.href = url;
+                      a.download = `${invoice.invoiceNumber || invoice.uuid}.xml`;
+                      a.click();
+                      URL.revokeObjectURL(url);
+                    }}
+                    className="text-xs font-bold border-emerald-300 text-emerald-800 hover:bg-emerald-100 gap-1.5"
+                  >
+                    <Receipt className="w-3.5 h-3.5" />
+                    Descargar XML
+                  </Button>
+                )}
                 <Button
+                  type="button"
                   variant="outline"
                   size="sm"
-                  onClick={() => {
-                    const xmlText = decodeBase64Utf8(invoice.xmlBase64);
-                    const blob = new Blob([xmlText], { type: "text/xml" });
-                    const url = URL.createObjectURL(blob);
-                    const a = document.createElement("a");
-                    a.href = url;
-                    a.download = `${invoice.invoiceNumber || invoice.uuid}.xml`;
-                    a.click();
-                    URL.revokeObjectURL(url);
-                  }}
-                  className="text-xs font-bold border-emerald-300 text-emerald-800 hover:bg-emerald-100 gap-1.5 shrink-0"
+                  disabled={unlinkingXml}
+                  onClick={handleUnlinkSatXml}
+                  className="text-xs font-bold border-rose-300 text-rose-700 hover:bg-rose-50 hover:text-rose-800 gap-1.5"
                 >
-                  <Receipt className="w-3.5 h-3.5" />
-                  Descargar XML
+                  {unlinkingXml ? (
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  ) : (
+                    <Unlink className="w-3.5 h-3.5" />
+                  )}
+                  Desvincular XML
                 </Button>
-              )}
+              </div>
             </div>
           )}
 

@@ -6,9 +6,19 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Loader2 } from "lucide-react";
 import { ErpDocument } from "@/app/actions/erp";
-import { doc, updateDoc, collection, query, where, getDocs, addDoc, increment } from "firebase/firestore";
+import { doc, getDoc, updateDoc, collection, query, where, getDocs, addDoc } from "firebase/firestore";
 import { db } from "@/lib/firebase/client";
 import { useAuth } from "@/context/AuthContext";
+import {
+  getLiveDocumentPaymentSummary,
+  recalculateDocumentPaidAndStatus,
+} from "@/lib/services/paymentOperations";
+import {
+  computeEffectivePaidAmount,
+  isCancelledStatus,
+  roundMoney2,
+  validatePaymentCap,
+} from "@/lib/utils/paymentGuards";
 
 interface AplicarAnticipoModalProps {
   anticipo: any;
@@ -49,22 +59,35 @@ export function AplicarAnticipoModal({ anticipo, isOpen, onOpenChange, onSuccess
     try {
       if (!companyId) return;
 
-      const [pedidosSnap, remisionesSnap, facturasSnap] = await Promise.all([
+      const [pedidosSnap, remisionesSnap, facturasSnap, paymentsSnap] = await Promise.all([
         getDocs(query(collection(db, "companies", companyId, "pedidos"), where("clientId", "==", anticipo.clientId))),
         getDocs(query(collection(db, "companies", companyId, "remisiones"), where("clientId", "==", anticipo.clientId))),
-        getDocs(query(collection(db, "companies", companyId, "facturas"), where("clientId", "==", anticipo.clientId)))
+        getDocs(query(collection(db, "companies", companyId, "facturas"), where("clientId", "==", anticipo.clientId))),
+        getDocs(query(collection(db, "companies", companyId, "payments"), where("clientId", "==", anticipo.clientId)))
       ]);
+
+      const paymentsByDocId = new Map<string, Array<Record<string, any>>>();
+      paymentsSnap.docs.forEach((pDoc) => {
+        const pData = pDoc.data();
+        const dId = String(pData.documentId || "").trim();
+        if (!dId) return;
+        const list = paymentsByDocId.get(dId) || [];
+        list.push(pData);
+        paymentsByDocId.set(dId, list);
+      });
 
       const localDocs: ErpDocument[] = [];
 
       pedidosSnap.docs.forEach(docSnap => {
         const d = docSnap.data();
         const status = String(d.status || "").trim().toLowerCase();
-        const isCanceled = status === "cancelado" || status === "cancelada" || status === "cancelled" || status === "anulado" || status === "anulada";
-        if (!isCanceled && status !== "surtido" && status !== "remisionado" && status !== "facturado" && status !== "pre_facturado" && status !== "completado") {
-          const total = Math.round(((parseFloat(d.totalAmount) || d.totalAmount || 0) + Number.EPSILON) * 100) / 100;
-          const paid = Math.round(((parseFloat(d.paidAmount) || d.paidAmount || 0) + Number.EPSILON) * 100) / 100;
-          const balance = Math.round((total - paid + Number.EPSILON) * 100) / 100;
+        if (!isCancelledStatus(status) && status !== "surtido" && status !== "remisionado" && status !== "facturado" && status !== "pre_facturado" && status !== "completado") {
+          const total = roundMoney2(d.totalAmount);
+          const paid = computeEffectivePaidAmount({
+            paymentsForDocument: paymentsByDocId.get(docSnap.id) || [],
+            storedPaidAmount: d.paidAmount,
+          });
+          const balance = roundMoney2(Math.max(0, total - paid));
           if (balance > 0.01) {
             localDocs.push({
               id: docSnap.id,
@@ -82,11 +105,13 @@ export function AplicarAnticipoModal({ anticipo, isOpen, onOpenChange, onSuccess
       remisionesSnap.docs.forEach(docSnap => {
         const d = docSnap.data();
         const status = String(d.status || "").trim().toLowerCase();
-        const isCanceled = status === "cancelado" || status === "cancelada" || status === "cancelled" || status === "anulado" || status === "anulada";
-        if (!isCanceled && status !== "facturada" && status !== "pagada") {
-          const total = Math.round(((parseFloat(d.totalAmount) || d.totalAmount || 0) + Number.EPSILON) * 100) / 100;
-          const paid = Math.round(((parseFloat(d.paidAmount) || d.paidAmount || 0) + Number.EPSILON) * 100) / 100;
-          const balance = Math.round((total - paid + Number.EPSILON) * 100) / 100;
+        if (!isCancelledStatus(status) && status !== "facturada" && status !== "pagada") {
+          const total = roundMoney2(d.totalAmount);
+          const paid = computeEffectivePaidAmount({
+            paymentsForDocument: paymentsByDocId.get(docSnap.id) || [],
+            storedPaidAmount: d.paidAmount,
+          });
+          const balance = roundMoney2(Math.max(0, total - paid));
           if (balance > 0.01) {
             localDocs.push({
               id: docSnap.id,
@@ -104,11 +129,13 @@ export function AplicarAnticipoModal({ anticipo, isOpen, onOpenChange, onSuccess
       facturasSnap.docs.forEach(docSnap => {
         const d = docSnap.data();
         const status = String(d.status || "").trim().toLowerCase();
-        const isCanceled = status === "cancelado" || status === "cancelada" || status === "cancelled" || status === "anulado" || status === "anulada";
-        if (!isCanceled && status !== "pagada") {
-          const total = Math.round(((parseFloat(d.totalAmount) || d.totalAmount || 0) + Number.EPSILON) * 100) / 100;
-          const paid = Math.round(((parseFloat(d.paidAmount) || d.paidAmount || 0) + Number.EPSILON) * 100) / 100;
-          const balance = Math.round((total - paid + Number.EPSILON) * 100) / 100;
+        if (!isCancelledStatus(status) && status !== "pagada") {
+          const total = roundMoney2(d.totalAmount);
+          const paid = computeEffectivePaidAmount({
+            paymentsForDocument: paymentsByDocId.get(docSnap.id) || [],
+            storedPaidAmount: d.paidAmount,
+          });
+          const balance = roundMoney2(Math.max(0, total - paid));
           if (balance > 0.01) {
             localDocs.push({
               id: docSnap.id,
@@ -139,15 +166,23 @@ export function AplicarAnticipoModal({ anticipo, isOpen, onOpenChange, onSuccess
     }));
   };
 
-  const totalApplied = Object.values(applications).reduce((acc, curr) => acc + curr, 0);
-  let remainingBalance = (anticipo?.balance || 0) - totalApplied;
+  const totalApplied = roundMoney2(Object.values(applications).reduce((acc, curr) => acc + curr, 0));
+  let remainingBalance = roundMoney2((anticipo?.balance || 0) - totalApplied);
   
   // Tolerancia para errores de redondeo de punto flotante y diferencias con ERP (hasta 5 centavos)
   if (Math.abs(remainingBalance) <= 0.05) {
     remainingBalance = 0;
   }
 
-  const canApply = totalApplied > 0 && remainingBalance >= 0;
+  const overflowingDocs = Object.entries(applications).filter(([docId, rawAmount]) => {
+    const amt = roundMoney2(rawAmount);
+    if (amt <= 0) return false;
+    const targetDoc = documents.find((d) => d.id === docId);
+    if (!targetDoc) return true;
+    return amt > roundMoney2(targetDoc.balance + 0.01);
+  });
+
+  const canApply = totalApplied > 0 && remainingBalance >= 0 && overflowingDocs.length === 0;
 
   const handleSubmit = async () => {
     if (!canApply) return;
@@ -155,25 +190,87 @@ export function AplicarAnticipoModal({ anticipo, isOpen, onOpenChange, onSuccess
 
     try {
       if (!companyId) throw new Error("No company ID");
-      
-      const docsToApply = Object.entries(applications).filter(([_, amount]) => amount > 0);
-      const newApplications = [];
-      
+
+      // Re-validate live balances against Firestore before mutating any state
+      const docsToApply = Object.entries(applications)
+        .map(([docId, amt]) => [docId, roundMoney2(amt)] as const)
+        .filter(([_, amount]) => amount > 0);
+
+      const antSnapLive = await getDoc(doc(db, "companies", companyId, "anticipos", anticipo.id));
+      if (!antSnapLive.exists()) {
+        throw new Error("El anticipo ya no existe.");
+      }
+      const liveAnticipoBalance = roundMoney2(antSnapLive.data().balance);
+      if (totalApplied > roundMoney2(liveAnticipoBalance + 0.05)) {
+        throw new Error(
+          `El total a aplicar ($${totalApplied.toFixed(2)}) excede el saldo disponible actual del anticipo ($${liveAnticipoBalance.toFixed(2)}).`
+        );
+      }
+
+      const validatedTargets: Array<{
+        docId: string;
+        amount: number;
+        docObj: ErpDocument | undefined;
+        collectionName: "pedidos" | "remisiones" | "facturas";
+        normDocType: "pedido" | "remision" | "factura";
+        orderId: string | null;
+      }> = [];
+
       for (const [docId, amount] of docsToApply) {
         const docObj = documents.find(d => d.id === docId);
-        
+        const collectionName: "pedidos" | "remisiones" | "facturas" =
+          docObj?.type === "Invoice" ? "facturas" : docObj?.type === "Remission" ? "remisiones" : "pedidos";
+        const normDocType: "pedido" | "remision" | "factura" =
+          collectionName === "facturas" ? "factura" : collectionName === "remisiones" ? "remision" : "pedido";
+
+        const targetSnap = await getDoc(doc(db, "companies", companyId, collectionName, docId));
+        if (!targetSnap.exists()) {
+          throw new Error(`El documento ${docObj?.number || docId} ya no existe.`);
+        }
+        const targetData = targetSnap.data();
+        const liveSummary = await getLiveDocumentPaymentSummary(companyId, docId);
+        const effectivePaid = computeEffectivePaidAmount({
+          paymentsForDocument: liveSummary.activeDocs.map((d) => d.data),
+          storedPaidAmount: targetData.paidAmount,
+        });
+        const capCheck = validatePaymentCap({
+          totalAmount: targetData.totalAmount,
+          activePaidSum: effectivePaid,
+          newAmount: amount,
+          documentStatus: targetData.status,
+          documentLabel: docObj?.number || docId,
+        });
+        if (!capCheck.valid) {
+          throw new Error(capCheck.error);
+        }
+
+        validatedTargets.push({
+          docId,
+          amount,
+          docObj,
+          collectionName,
+          normDocType,
+          orderId: targetData.orderId ? String(targetData.orderId) : null,
+        });
+      }
+
+      const newApplications = [];
+
+      for (const item of validatedTargets) {
+        const { docId, amount, docObj, normDocType, orderId } = item;
+
         const originalMethod = anticipo.paymentTermName || anticipo.method || "Efectivo";
         const folioStr = anticipo.folio ? String(anticipo.folio).padStart(4, '0') : anticipo.id.substring(0, 5).toUpperCase();
-        
+
         // 1. Registrar pago localmente en Firestore
-        const paymentData = {
+        const paymentData: Record<string, any> = {
           amount: amount,
           date: paymentDate,
           method: originalMethod,
           originalMethod: "Anticipo",
           reference: `Aplicación de Anticipo ANT-${folioStr} (${originalMethod})`,
           documentId: docId,
-          documentType: docObj?.type === "Invoice" ? "factura" : (docObj?.type === "Remission" ? "remision" : "pedido"),
+          documentType: normDocType,
           documentNumber: docObj?.number || docId,
           clientId: anticipo.clientId || "",
           clientName: anticipo.clientName || "",
@@ -183,33 +280,18 @@ export function AplicarAnticipoModal({ anticipo, isOpen, onOpenChange, onSuccess
           anticipoId: anticipo.id,
           createdAt: new Date().toISOString()
         };
+        if (normDocType === "pedido") {
+          paymentData.orderId = docId;
+        } else if (orderId) {
+          paymentData.orderId = orderId;
+        }
 
         await addDoc(collection(db, "companies", companyId, "payments"), paymentData);
 
-        // 2. Actualizar el saldo pagado (paidAmount) en el documento de destino
-        let collectionName = "";
-        if (docObj?.type === "Order") collectionName = "pedidos";
-        else if (docObj?.type === "Remission") collectionName = "remisiones";
-        else if (docObj?.type === "Invoice") collectionName = "facturas";
-
-        if (collectionName) {
-          const docRef = doc(db, "companies", companyId, collectionName, docId);
-          
-          const totalAmount = docObj?.total || 0;
-          const prevPaidAmount = totalAmount - (docObj?.balance || 0);
-          const newPaidAmount = prevPaidAmount + amount;
-
-          const updates: any = {
-            paidAmount: increment(amount)
-          };
-
-          if (newPaidAmount >= totalAmount - 0.01) {
-            if (docObj?.type === "Invoice" || docObj?.type === "Remission") {
-              updates.status = "pagada";
-            }
-          }
-
-          await updateDoc(docRef, updates);
+        // 2. Recalcular el saldo pagado y estatus del documento destino (y pedido origen si aplica)
+        await recalculateDocumentPaidAndStatus(companyId, docId, normDocType);
+        if (orderId && normDocType !== "pedido") {
+          await recalculateDocumentPaidAndStatus(companyId, orderId, "pedido");
         }
 
         // Tracking paramétrico para el Dashboard y Flujo Ciego
@@ -223,7 +305,7 @@ export function AplicarAnticipoModal({ anticipo, isOpen, onOpenChange, onSuccess
       }
 
       // Actualizar el anticipo en Firestore
-      let newBalance = anticipo.balance - totalApplied;
+      let newBalance = roundMoney2(liveAnticipoBalance - totalApplied);
       
       // Aplicar tolerancia de redondeo antes de guardar para evitar que quede abierto por centavos
       if (Math.abs(newBalance) <= 0.05) {
@@ -232,11 +314,11 @@ export function AplicarAnticipoModal({ anticipo, isOpen, onOpenChange, onSuccess
       
       const newStatus = newBalance <= 0 ? "applied" : "partially_applied";
 
-      const existingApps = anticipo.applications || [];
+      const existingApps = antSnapLive.data().applications || [];
 
       const ref = doc(db, "companies", companyId, "anticipos", anticipo.id);
       await updateDoc(ref, {
-        balance: newBalance,
+        balance: Math.max(0, newBalance),
         status: newStatus,
         applications: [...existingApps, ...newApplications],
         updatedAt: new Date()
@@ -244,9 +326,9 @@ export function AplicarAnticipoModal({ anticipo, isOpen, onOpenChange, onSuccess
 
       onSuccess();
       onOpenChange(false);
-    } catch (error) {
+    } catch (error: any) {
       console.error("Error al aplicar", error);
-      alert("Hubo un error al aplicar el anticipo.");
+      alert(error?.message || "Hubo un error al aplicar el anticipo.");
     } finally {
       setIsApplying(false);
     }
@@ -325,7 +407,10 @@ export function AplicarAnticipoModal({ anticipo, isOpen, onOpenChange, onSuccess
               <p className="text-sm text-muted-foreground p-4 bg-muted/20 border rounded-md text-center">No hay documentos que coincidan con la búsqueda.</p>
             ) : (
               <div className="border rounded-md divide-y overflow-hidden max-h-60 overflow-y-auto">
-                {filteredDocuments.map(doc => (
+                {filteredDocuments.map(doc => {
+                  const enteredAmt = roundMoney2(applications[doc.id] || 0);
+                  const isOverDoc = enteredAmt > roundMoney2(doc.balance + 0.01);
+                  return (
                  <div key={doc.id} className="p-4 flex items-center justify-between gap-4 bg-card">
                     <div>
                       <p className="font-medium text-sm flex items-center gap-2">
@@ -335,6 +420,11 @@ export function AplicarAnticipoModal({ anticipo, isOpen, onOpenChange, onSuccess
                         </span>
                       </p>
                       <p className="text-sm text-muted-foreground">Saldo Doc: ${doc.balance.toLocaleString('es-MX', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}</p>
+                      {isOverDoc && (
+                        <p className="text-[11px] font-semibold text-destructive mt-1">
+                          Excede el saldo pendiente del documento (${doc.balance.toLocaleString('es-MX', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}).
+                        </p>
+                      )}
                     </div>
                     <div className="flex items-center gap-2">
                       <span className="text-xs text-muted-foreground">Monto a aplicar:</span>
@@ -343,14 +433,15 @@ export function AplicarAnticipoModal({ anticipo, isOpen, onOpenChange, onSuccess
                         min="0"
                         max={Math.min(doc.balance, anticipo.balance)}
                         step="0.01"
-                        className="w-32"
+                        className={`w-32 ${isOverDoc ? 'border-destructive focus-visible:ring-destructive' : ''}`}
                         placeholder="0.00"
                         value={applications[doc.id] || ""}
                         onChange={(e) => handleApplyChange(doc.id, e.target.value)}
                       />
                     </div>
                  </div> 
-                ))}
+                  );
+                })}
               </div>
             )}
           </div>

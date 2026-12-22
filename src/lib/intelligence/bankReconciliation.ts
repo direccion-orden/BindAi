@@ -3,6 +3,7 @@ import type { Firestore } from "firebase-admin/firestore";
 import { findBankAccountingAccount, isCreditAccount } from "../../types/bank";
 import { parseCfdiItems } from "../cfdi/parseInvoiceItems";
 import { cleanText, formatDateDDMMYY, normalizeDate } from "../services/bankTransactionMatcher";
+import { computeEffectivePaidAmount } from "../utils/paymentGuards";
 import {
   applyTransferAmbiguityGuards,
   computeRealCfdiVatSplit,
@@ -1933,7 +1934,14 @@ export async function reconcileBankTransaction(
       }
       const docNum = String(dData.remissionNumber || dData.invoiceNumber || dData.orderNumber || docSnap.id);
       const docTotal = roundMoney(toNumber(dData.totalAmount ?? dData.total, 0));
-      const docPaid = roundMoney(toNumber(dData.paidAmount, 0));
+      const liveDocPaymentsSnap = await companyRef
+        .collection("payments")
+        .where("documentId", "==", docSnap.id)
+        .get();
+      const docPaid = computeEffectivePaidAmount({
+        paymentsForDocument: liveDocPaymentsSnap.docs.map((p) => p.data()),
+        storedPaidAmount: dData.paidAmount,
+      });
       const docOutstanding = roundMoney(Math.max(0, docTotal - docPaid));
 
       const alreadyCoveredByAnt =
@@ -2560,7 +2568,7 @@ export async function reconcileBankTransaction(
   }
 
   // !isCharge: Income match (facturas / remisiones / TPV batch)
-  const resolvedDocs: { col: "facturas" | "remisiones"; data: RawRecord; isTpvSale: boolean; num: string; outstanding: number; total: number }[] = [];
+  const resolvedDocs: { col: "facturas" | "remisiones"; data: RawRecord; isTpvSale: boolean; num: string; paid: number; outstanding: number; total: number }[] = [];
   for (const dId of docIds) {
     let foundCol: "facturas" | "remisiones" | null =
       input.documentCollection === "facturas" || input.documentCollection === "remisiones"
@@ -2590,7 +2598,14 @@ export async function reconcileBankTransaction(
     }
 
     const total = roundMoney(toNumber(foundData.totalAmount ?? foundData.total, 0));
-    const paid = roundMoney(toNumber(foundData.paidAmount, 0));
+    const livePaySnap = await companyRef
+      .collection("payments")
+      .where("documentId", "==", foundData.id)
+      .get();
+    const paid = computeEffectivePaidAmount({
+      paymentsForDocument: livePaySnap.docs.map((p) => p.data()),
+      storedPaidAmount: foundData.paidAmount,
+    });
     const outstanding = roundMoney(Math.max(0, total - paid));
     const st = String(foundData.status || "").trim().toLowerCase();
     const paymentsArr = Array.isArray(foundData.payments) ? foundData.payments : [];
@@ -2603,7 +2618,7 @@ export async function reconcileBankTransaction(
         /shopify|ecommerce|web|tienda/i.test(String(foundData.channel || foundData.origin || "")));
     const isTpvSale = foundCol === "remisiones" && ((st === "pagada" || paid >= total - 0.01) && (hasCard || isEcommerceRem));
 
-    if (!isTpvSale && !input.allowNewPaymentIfPreexisting && outstanding < 0.01 && total > 0) {
+    if (!isTpvSale && outstanding < 0.01 && total > 0) {
       throw new Error(
         `El documento '${String(foundData.remissionNumber || foundData.invoiceNumber || foundData.id)}' ya está pagado ($${paid.toFixed(2)} de $${total.toFixed(2)}). Verifica en find_reconciliation_candidates si corresponde a un anticipo o cobro preexistente y usa mode='link_anticipo' o 'link_payment' sin crear otro ingreso.`
       );
@@ -2614,6 +2629,7 @@ export async function reconcileBankTransaction(
       data: foundData,
       isTpvSale,
       num: String(foundData.remissionNumber || foundData.invoiceNumber || foundData.number || foundData.id),
+      paid,
       outstanding,
       total,
     });
@@ -2651,8 +2667,14 @@ export async function reconcileBankTransaction(
       } else {
         const applyAmount =
           resolvedDocs.length === 1
-            ? roundMoney(docItem.outstanding > 0 ? Math.min(txAbs, docItem.outstanding) : txAbs)
+            ? roundMoney(Math.min(txAbs, docItem.outstanding))
             : roundMoney(docItem.outstanding > 0 ? docItem.outstanding : docItem.total || txAbs);
+
+        if (applyAmount <= 0.009) {
+          throw new Error(
+            `El documento '${docItem.num}' ya no tiene saldo pendiente por cubrir ($${docItem.paid.toFixed(2)} de $${docItem.total.toFixed(2)}).`
+          );
+        }
 
         const paymentId = crypto.randomUUID();
         const paymentPayload: Record<string, unknown> = {
@@ -2678,8 +2700,9 @@ export async function reconcileBankTransaction(
         txCreatedPaymentIds.push(paymentId);
 
         const docRef = companyRef.collection(docItem.col).doc(docItem.data.id);
-        const currentPaid = toNumber((await docRef.get()).data()?.paidAmount, 0);
-        const newPaid = roundMoney(currentPaid + applyAmount);
+        const newPaid = roundMoney(docItem.paid + applyAmount);
+        docItem.paid = newPaid;
+        docItem.outstanding = roundMoney(Math.max(0, docItem.total - newPaid));
         const targetStatus = docItem.col === "remisiones" ? "pagada" : "cobrada";
         const docUpdates: Record<string, unknown> = { paidAmount: newPaid, updatedAt: nowIso };
         if (newPaid >= docItem.total - 0.01 && docItem.total > 0) {

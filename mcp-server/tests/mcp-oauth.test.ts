@@ -438,14 +438,16 @@ describe("EODC Intelligence MCP Server (OAuth 2.1 PKCE + 10 Streamable HTTP Tool
     await client.connect(transport);
 
     const listed = await client.listTools();
-    assert.equal(listed.tools.length, 22);
+    assert.equal(listed.tools.length, 23);
     assert.ok(listed.tools.some((t) => t.name === "export_sales_document_pdf"));
+    assert.ok(listed.tools.some((t) => t.name === "register_expense_from_transfer"));
     const writeToolNames = new Set([
       "create_sales_order",
       "update_sales_order",
       "create_payment_evidence",
       "reconcile_bank_transaction",
       "unreconcile_bank_transaction",
+      "register_expense_from_transfer",
     ]);
     for (const t of listed.tools) {
       if (writeToolNames.has(t.name)) {

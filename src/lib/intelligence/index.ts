@@ -197,3 +197,13 @@ export {
   type ReconcileBankTransactionResultData,
   type UnreconcileBankTransactionResultData,
 } from "./bankReconciliation";
+
+export {
+  registerExpenseFromTransfer,
+  type BankTransactionCandidateSummary,
+  type FiscalInvoiceCandidateSummary,
+  type RegisterExpenseFromTransferData,
+  type RegisterExpenseFromTransferInput,
+  type RegisterExpenseFromTransferRuntimeOptions,
+  type TransferActor,
+} from "./transferExpenses";

@@ -63,9 +63,9 @@ export function normalizeDate(raw: unknown, fallbackStr: string = new Date().toI
     .normalize('NFD')
     .replace(/[\u0300-\u036f]/g, '');
 
-  // 1. Fechas largas en español/texto: "viernes, 11 de diciembre de 2026", "4 de diciembre de 2026", "18-jun-26", "4 dic 2026"
+  // 1. Fechas largas en español/texto: "viernes, 11 de diciembre de 2026", "4 de diciembre de 2026", "21 diciembre 2026, 10:12"
   const longTextMatch = lowerClean.match(
-    /^(?:[a-z]+[,\s]+)?(\d{1,2})\s*(?:de\s+|[-/]\s*|\s+)([a-z]{3,12})\s*(?:de\s+|del\s+|[-/,]\s*|\s+)(\d{2,4})(?:\s.*)?$/
+    /^(?:[a-z]+[,\s]+)?(\d{1,2})\s*(?:de\s+|[-/]\s*|\s+)([a-z]{3,12})\s*(?:de\s+|del\s+|[-/,]\s*|\s+)(\d{2,4})(?:[,\s].*)?$/
   );
   if (longTextMatch) {
     const month = MONTH_NAME_MAP[longTextMatch[2]];
@@ -78,7 +78,7 @@ export function normalizeDate(raw: unknown, fallbackStr: string = new Date().toI
 
   // 2. Fechas tipo inglés: "Friday, December 11, 2026" o "Dec 11, 2026"
   const engTextMatch = lowerClean.match(
-    /^(?:[a-z]+[,\s]+)?([a-z]{3,12})\s+(\d{1,2}),?\s+(\d{2,4})(?:\s.*)?$/
+    /^(?:[a-z]+[,\s]+)?([a-z]{3,12})\s+(\d{1,2}),?\s+(\d{2,4})(?:[,\s].*)?$/
   );
   if (engTextMatch) {
     const month = MONTH_NAME_MAP[engTextMatch[1]];

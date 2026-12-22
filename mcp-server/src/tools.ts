@@ -22,6 +22,7 @@ import {
   listExpensesAndCosts,
   listSalesDocuments,
   reconcileBankTransaction,
+  registerExpenseFromTransfer,
   resolveSalesDocumentForPdf,
   searchOrderCatalog,
   unreconcileBankTransactionServer,
@@ -1139,6 +1140,162 @@ export function createEodcMcpServer(db: Firestore, options: McpServerOptions = {
     async (args, extra) =>
       withWriteAudit("unreconcile_bank_transaction", args, extra.authInfo, reconciliationWritePolicy(), (ctx) =>
         unreconcileBankTransactionServer(db, ctx.companyId, args, { uid: ctx.uid, email: ctx.email })
+      )
+  );
+
+  // 22. register_expense_from_transfer
+  server.registerTool(
+    "register_expense_from_transfer",
+    {
+      title: "Registrar Gasto desde Comprobante de Transferencia",
+      description:
+        "Registra un gasto operativo en el ERP a partir de los datos (y archivo opcional) de un comprobante de transferencia bancaria (BBVA, Banregio, SPEI, etc.). Busca y vincula automáticamente una factura fiscal SAT compatible en expenses_inbox si existe, y si el movimiento bancario ya fue cargado al ERP lo concilia creando su egreso y póliza contable; si aún no existe en bancos, deja el gasto registrado como pendiente para futura conciliación.",
+      inputSchema: {
+        amount: z
+          .number()
+          .positive()
+          .describe("Importe total de la transferencia en MXN tal como aparece en el comprobante (sin sumar comisión separada)."),
+        date: z
+          .string()
+          .optional()
+          .describe("Fecha de la transferencia (YYYY-MM-DD o fecha legible como '21 diciembre 2026')."),
+        beneficiaryName: z
+          .string()
+          .max(200)
+          .optional()
+          .describe("Nombre del beneficiario / cuenta destino mostrado en el comprobante (ej. 'GG CONSULTORIA LEGAL')."),
+        concept: z
+          .string()
+          .max(500)
+          .optional()
+          .describe("Concepto de pago del comprobante (ej. 'NOTARIO')."),
+        reference: z
+          .string()
+          .max(120)
+          .optional()
+          .describe("Referencia numérica o alfanumérica de la transferencia."),
+        operationFolio: z
+          .string()
+          .max(120)
+          .optional()
+          .describe("Folio de operación bancaria (ej. '0045425330')."),
+        trackingKey: z
+          .string()
+          .max(160)
+          .optional()
+          .describe("Clave de rastreo SPEI/bancaria (ej. 'BNET01002612210045425330')."),
+        sourceBankName: z
+          .string()
+          .max(100)
+          .optional()
+          .describe("Banco origen del comprobante (ej. 'BBVA', 'Banregio')."),
+        sourceAccountLast4: z
+          .string()
+          .max(20)
+          .optional()
+          .describe("Últimos dígitos de la cuenta origen (ej. '97444' o '7444')."),
+        destinationAccountLast4: z
+          .string()
+          .max(20)
+          .optional()
+          .describe("Últimos dígitos de la cuenta destino (ej. '00105')."),
+        transferCommission: z
+          .number()
+          .min(0)
+          .optional()
+          .describe("Comisión por transferencia informada en el comprobante (opcional, ej. 6.50)."),
+        notes: z.string().max(1000).optional().describe("Notas adicionales del gasto."),
+        file: OpenAIUploadedFileSchema.optional().describe(
+          "Comprobante (imagen o PDF) inyectado por ChatGPT si está disponible."
+        ),
+        fileUrl: z
+          .string()
+          .optional()
+          .describe("URL pública HTTPS opcional del comprobante (útil en Muse / clientes MCP estándar)."),
+        fileBase64: z
+          .string()
+          .optional()
+          .describe("Contenido base64 (o data URI) opcional del comprobante."),
+        fileName: z.string().optional().describe("Nombre de archivo opcional si se envía fileUrl o fileBase64."),
+        mimeType: z.string().optional().describe("Tipo MIME opcional si se envía fileUrl o fileBase64."),
+        satInvoiceId: z
+          .string()
+          .optional()
+          .describe("ID de factura fiscal en expenses_inbox (opcional; si se omite se busca automáticamente)."),
+        invoiceUuid: z
+          .string()
+          .optional()
+          .describe("UUID fiscal SAT para enlazar explícitamente una factura en expenses_inbox."),
+        autoMatchFiscalInvoice: z
+          .boolean()
+          .optional()
+          .describe("Si true (defecto), busca y enlaza automáticamente un CFDI compatible en expenses_inbox."),
+        bankAccountId: z
+          .string()
+          .optional()
+          .describe("ID de cuenta bancaria para conciliar manualmente (opcional)."),
+        transactionId: z
+          .string()
+          .optional()
+          .describe("ID específico de movimiento bancario pendiente a conciliar (opcional)."),
+        autoReconcileBank: z
+          .boolean()
+          .optional()
+          .describe("Si true (defecto), busca y concilia automáticamente el cargo bancario ya cargado en el ERP."),
+        vendorId: z.string().optional().describe("ID explícito del proveedor en vendors (opcional)."),
+        createVendorIfMissing: z
+          .boolean()
+          .optional()
+          .describe("Si true (defecto), crea el proveedor con secuencia PROV-XXXXX si no existe."),
+        accountingAccountId: z
+          .string()
+          .optional()
+          .describe("ID de cuenta contable del gasto (opcional; se resuelve por reglas/historial si se omite)."),
+        accountingAccountCode: z
+          .string()
+          .optional()
+          .describe("Código de cuenta contable del gasto (ej. '601.01' o '602.01') si no se conoce el ID."),
+        costCenterId: z.string().nullable().optional().describe("ID de centro de costos opcional."),
+        locationId: z.string().optional().describe("ID de sucursal opcional."),
+        locationName: z.string().optional().describe("Nombre de sucursal opcional."),
+        vatRate: z
+          .number()
+          .min(0)
+          .max(1)
+          .optional()
+          .describe("Tasa de IVA decimal (ej. 0.16 o 0; por defecto usa la del CFDI o 0.16)."),
+        markAsNonDeductible: z
+          .boolean()
+          .optional()
+          .describe("Si true y no existe factura SAT, marca el gasto como no deducible en lugar de pendiente de CFDI."),
+        dryRun: z
+          .boolean()
+          .optional()
+          .describe("Si true, previsualiza factura SAT, proveedor, clasificación contable y movimiento bancario candidatos sin escribir cambios."),
+        idempotencyKey: z
+          .string()
+          .max(120)
+          .optional()
+          .describe("Clave opcional para evitar duplicados ante reintentos."),
+      },
+      annotations: ORDER_WRITE_ANNOTATIONS,
+      _meta: {
+        "openai/fileParams": ["file"],
+      },
+    },
+    async (args, extra) =>
+      withWriteAudit("register_expense_from_transfer", args, extra.authInfo, reconciliationWritePolicy(), (ctx) =>
+        registerExpenseFromTransfer(
+          db,
+          options.storage,
+          ctx.companyId,
+          args,
+          { uid: ctx.uid, email: ctx.email },
+          {
+            storageBucket: options.config?.firebaseStorageBucket,
+            fetcher: options.evidenceFetcher,
+          }
+        )
       )
   );
 

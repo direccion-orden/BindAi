@@ -20,7 +20,9 @@ import { ClientNameWithNumber } from "@/components/ventas/ClientNameWithNumber";
 import {
   cancelActivePaymentsForDocument,
   confirmCancelWithActivePayments,
+  getLiveOrderTotalPaidSum,
 } from "@/lib/services/paymentOperations";
+import { roundMoney2, validateOrderTotalReduction } from "@/lib/utils/paymentGuards";
 
 export default function PedidoDetallePage({ params: paramsPromise }: { params: Promise<{ id: string }> }) {
   const params = React.use(paramsPromise);
@@ -177,6 +179,27 @@ export default function PedidoDetallePage({ params: paramsPromise }: { params: P
         order.globalDiscountValue || 0
       );
 
+      // Guard: prevent reducing order total below already-collected active payments
+      const livePaySummary = await getLiveOrderTotalPaidSum(
+        companyId,
+        order.id,
+        order.remissionId,
+        order.invoiceId
+      );
+      const effectivePaid = livePaySummary.hasAnyPaymentRecords
+        ? livePaySummary.activePaidSum
+        : roundMoney2(order.paidAmount);
+      const reductionGuard = validateOrderTotalReduction({
+        newTotalAmount: calc.total,
+        activePaidSum: effectivePaid,
+        orderNumber: order.orderNumber,
+      });
+      if (!reductionGuard.valid) {
+        alert(reductionGuard.error);
+        setSaving(false);
+        return;
+      }
+
       let finalProjectId = order.projectId;
       let finalProjectName = order.projectId ? (projects.find(p => p.id === order.projectId)?.name || null) : null;
 
@@ -208,6 +231,13 @@ export default function PedidoDetallePage({ params: paramsPromise }: { params: P
         finalWarehouseName = warehouses.find(w => w.id === order.warehouseId)?.name || order.warehouseName || "";
       }
 
+      let nextStatus = order.status;
+      if (order.status === "por_surtir" && effectivePaid >= calc.total - 0.01 && calc.total > 0) {
+        nextStatus = "pagado";
+      } else if (order.status === "pagado" && effectivePaid < calc.total - 0.01) {
+        nextStatus = "por_surtir";
+      }
+
       const updatedOrder = {
         ...order,
         items: sanitizedItems,
@@ -222,6 +252,8 @@ export default function PedidoDetallePage({ params: paramsPromise }: { params: P
         globalDiscountAmount: calc.globalDiscountTotal,
         tax: calc.tax,
         totalAmount: calc.total,
+        paidAmount: effectivePaid,
+        status: nextStatus,
         createdAt: new Date(orderDate + "T" + (order.createdAt?.split('T')[1] || new Date().toISOString().split('T')[1])).toISOString()
       };
 

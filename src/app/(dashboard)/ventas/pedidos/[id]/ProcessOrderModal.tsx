@@ -14,6 +14,12 @@ import { getNextSequence } from "@/lib/firebase/counters";
 import { formatClientNumber } from "@/lib/utils/clientNumber";
 import { distributeDiscountAndTax } from "@/lib/utils/discountEngine";
 import { calculateDueDate, validateClientCreditLimit } from "@/lib/utils/creditUtils";
+import {
+  isPaymentActive,
+  remapAnticipoApplicationsForTarget,
+  roundMoney2,
+} from "@/lib/utils/paymentGuards";
+import { isAnticipoApplicationPayment } from "@/lib/utils/paymentFilters";
 
 export function ProcessOrderModal({
   isOpen,
@@ -203,8 +209,9 @@ export function ProcessOrderModal({
     targetNumber: string,
     documentDate: string,
     targetClientId: string | null
-  ): Promise<number> => {
+  ): Promise<{ totalPaid: number; hasAnyPaymentRecords: boolean }> => {
     let totalPaid = 0;
+    let hasAnyPaymentRecords = false;
     try {
       const paymentsRef = collection(db, "companies", companyId, "payments");
       const queries = [
@@ -223,15 +230,18 @@ export function ProcessOrderModal({
         }
       }
 
+      hasAnyPaymentRecords = seenDocs.size > 0;
+      const toAppType: "Remission" | "Invoice" = targetType === "factura" ? "Invoice" : "Remission";
+
       for (const pDoc of seenDocs.values()) {
         const pData = pDoc.data();
-        const st = String(pData.status || "").trim().toLowerCase();
-        if (st === "cancelado" || st === "cancelada" || st === "cancelled") continue;
+        if (!isPaymentActive(pData)) continue;
         // Skip orderNumber fallback collisions belonging to another client
         if (order.clientId && pData.clientId && pData.documentId !== order.id && pData.clientId !== order.clientId) {
           continue;
         }
-        totalPaid += Number(pData.amount) || 0;
+        const pAmt = roundMoney2(pData.amount);
+        totalPaid = roundMoney2(totalPaid + pAmt);
         await updateDoc(pDoc.ref, {
           documentId: targetId,
           documentType: targetType,
@@ -240,11 +250,37 @@ export function ProcessOrderModal({
           orderId: order.id,
           ...(targetClientId && pData.clientId !== targetClientId ? { clientId: targetClientId } : {}),
         });
+
+        // Keep anticipo.applications synced with the new remision/factura
+        if (isAnticipoApplicationPayment(pData) && pData.anticipoId) {
+          const antRef = doc(db, "companies", companyId, "anticipos", String(pData.anticipoId));
+          const antSnap = await getDoc(antRef);
+          if (antSnap.exists()) {
+            const antData = antSnap.data();
+            const remapped = remapAnticipoApplicationsForTarget(
+              Array.isArray(antData.applications) ? antData.applications : [],
+              {
+                fromDocumentId: String(order.id),
+                fromDocumentNumber: order.orderNumber || String(pData.documentNumber || ""),
+                toDocumentId: targetId,
+                toDocumentNumber: targetNumber,
+                toDocumentType: toAppType,
+                amount: pAmt,
+              }
+            );
+            if (remapped.changed) {
+              await updateDoc(antRef, {
+                applications: remapped.applications,
+                updatedAt: new Date().toISOString(),
+              });
+            }
+          }
+        }
       }
     } catch (payErr) {
       console.error("Error updating related payments:", payErr);
     }
-    return totalPaid;
+    return { totalPaid, hasAnyPaymentRecords };
   };
 
   const handleProcess = async () => {
@@ -302,8 +338,8 @@ export function ProcessOrderModal({
     const milliseconds = String(now.getMilliseconds()).padStart(3, '0');
     const appliedISO = new Date(`${appliedDate}T${hours}:${minutes}:${seconds}.${milliseconds}`).toISOString();
 
-    // 2.5 Relate existing payments to the new remission and calculate total paid
-    const totalPaidFromPayments = await migrateOrderPaymentsToTarget(
+    // 2.5 Relate existing payments to the new remission and calculate total paid from authoritative payment rows
+    const { totalPaid: totalPaidFromPayments, hasAnyPaymentRecords } = await migrateOrderPaymentsToTarget(
       remId,
       "remision",
       remNumber,
@@ -311,8 +347,9 @@ export function ProcessOrderModal({
       order.clientId || null
     );
 
-    // Final paid amount should be the maximum between the order's reported paid amount and the sum of payments found
-    const finalPaidAmount = Math.max(order.paidAmount || 0, totalPaidFromPayments);
+    const finalPaidAmount = hasAnyPaymentRecords
+      ? totalPaidFromPayments
+      : roundMoney2(order.paidAmount || 0);
     const finalIsPaid = finalPaidAmount >= (order.totalAmount - 0.01);
 
     const selectedClient = clients.find(c => c.id === (selectedClientId || order.clientId));
@@ -359,7 +396,9 @@ export function ProcessOrderModal({
     // 2. Update Order
     await updateDoc(doc(db, "companies", companyId, "pedidos", order.id), {
       status: "remisionado",
-      remissionId: remId
+      remissionId: remId,
+      paidAmount: finalPaidAmount,
+      updatedAt: appliedISO,
     });
 
     // 3. Deduct Inventory
@@ -506,7 +545,7 @@ export function ProcessOrderModal({
 
     // 2.5 Relate existing payments to the new pre-invoice and calculate total paid
     const targetClientId = selectedClientId || order.clientId || null;
-    const totalPaidFromPayments = await migrateOrderPaymentsToTarget(
+    const { totalPaid: totalPaidFromPayments, hasAnyPaymentRecords } = await migrateOrderPaymentsToTarget(
       invId,
       "factura",
       invNumber,
@@ -514,7 +553,9 @@ export function ProcessOrderModal({
       targetClientId
     );
 
-    const finalPaidAmount = Math.max(order.paidAmount || 0, totalPaidFromPayments);
+    const finalPaidAmount = hasAnyPaymentRecords
+      ? totalPaidFromPayments
+      : roundMoney2(order.paidAmount || 0);
 
     await setDoc(doc(db, "companies", companyId, "facturas", invId), {
       id: invId,
@@ -540,7 +581,8 @@ export function ProcessOrderModal({
 
     await updateDoc(doc(db, "companies", companyId, "pedidos", order.id), {
       status: "pre_facturado",
-      invoiceId: invId
+      invoiceId: invId,
+      paidAmount: finalPaidAmount,
     });
 
     alert("Pre-Factura creada exitosamente. Podrás timbrarla más tarde.");
@@ -561,7 +603,7 @@ export function ProcessOrderModal({
 
       // 2.5 Relate existing payments to the new invoice and calculate total paid
       const targetClientId = selectedClientId || order.clientId || null;
-      const totalPaidFromPayments = await migrateOrderPaymentsToTarget(
+      const { totalPaid: totalPaidFromPayments, hasAnyPaymentRecords } = await migrateOrderPaymentsToTarget(
         invId,
         "factura",
         invNumber,
@@ -569,7 +611,9 @@ export function ProcessOrderModal({
         targetClientId
       );
 
-      const finalPaidAmount = Math.max(order.paidAmount || 0, totalPaidFromPayments);
+      const finalPaidAmount = hasAnyPaymentRecords
+        ? totalPaidFromPayments
+        : roundMoney2(order.paidAmount || 0);
 
       await setDoc(doc(db, "companies", companyId, "facturas", invId), {
         id: invId,
@@ -597,7 +641,8 @@ export function ProcessOrderModal({
 
       await updateDoc(doc(db, "companies", companyId, "pedidos", order.id), {
         status: "facturado",
-        invoiceId: invId
+        invoiceId: invId,
+        paidAmount: finalPaidAmount,
       });
 
       alert("Factura timbrada exitosamente (Folio Fiscal: " + (facturamaUuid || 'Pendiente') + ")");

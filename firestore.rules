@@ -177,6 +177,9 @@ service cloud.firestore {
       match /facturas/{docId} {
         allow read, write: if isUserOfCompany(companyId);
       }
+      match /collection_comments/{docId} {
+        allow read, write: if isUserOfCompany(companyId);
+      }
       match /projects/{docId} {
         allow read, write: if isUserOfCompany(companyId);
       }

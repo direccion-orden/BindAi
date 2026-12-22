@@ -21,9 +21,15 @@ import {
   Calendar,
   CheckCircle2,
   AlertCircle,
-  AlertTriangle
+  AlertTriangle,
+  MessageSquare
 } from "lucide-react";
 import Link from "next/link";
+import {
+  CollectionCommentsModal,
+  type CollectionComment,
+  type CollectionCommentTarget
+} from "@/components/cuentas-cobrar/CollectionCommentsModal";
 import {
   buildReceivablePaymentIndex,
   detectClientPaymentAnomalies,
@@ -76,6 +82,11 @@ export default function CuentasCobrarPage() {
   const [facturas, setFacturas] = useState<any[]>([]);
   const [payments, setPayments] = useState<any[]>([]);
   const [anticipos, setAnticipos] = useState<any[]>([]);
+  const [collectionComments, setCollectionComments] = useState<CollectionComment[]>([]);
+
+  // Collection comments modal state
+  const [commentModalOpen, setCommentModalOpen] = useState(false);
+  const [commentTarget, setCommentTarget] = useState<CollectionCommentTarget | null>(null);
 
   // UI state
   const [searchTerm, setSearchTerm] = useState("");
@@ -197,6 +208,18 @@ export default function CuentasCobrarPage() {
       setLoading(false);
     });
 
+    const unsubComments = onSnapshot(
+      firestoreQuery(collection(db, "companies", companyId, "collection_comments"), orderBy("createdAt", "desc")),
+      (snap) => {
+        setCollectionComments(
+          snap.docs.map(d => ({ id: d.id, ...(d.data() as Omit<CollectionComment, "id">) }))
+        );
+      },
+      (error) => {
+        console.error("Error loading collection_comments:", error);
+      }
+    );
+
     return () => {
       unsubClients();
       unsubLocations();
@@ -205,6 +228,7 @@ export default function CuentasCobrarPage() {
       unsubFacturas();
       unsubPayments();
       unsubAnticipos();
+      unsubComments();
     };
   }, [companyId]);
 
@@ -849,6 +873,42 @@ export default function CuentasCobrarPage() {
     }
   };
 
+  const commentsIndex = useMemo(() => {
+    const byClient = new Map<string, CollectionComment[]>();
+    const byDocument = new Map<string, CollectionComment[]>();
+    for (const c of collectionComments) {
+      if (c.clientId) {
+        const list = byClient.get(c.clientId) || [];
+        list.push(c);
+        byClient.set(c.clientId, list);
+      }
+      if (c.documentId && c.documentType) {
+        const key = `${c.documentType}:${c.documentId}`;
+        const list = byDocument.get(key) || [];
+        list.push(c);
+        byDocument.set(key, list);
+      }
+    }
+    return { byClient, byDocument };
+  }, [collectionComments]);
+
+  const openCommentsModal = (client: ClientDebt, docItem?: CuentasCobrarDoc) => {
+    setCommentTarget({
+      clientId: client.clientId,
+      clientName: client.clientName,
+      totalSaldo: client.totalSaldo,
+      document: docItem
+        ? {
+            id: docItem.id,
+            type: docItem.type,
+            number: docItem.number,
+            saldo: docItem.saldo,
+          }
+        : null,
+    });
+    setCommentModalOpen(true);
+  };
+
   if (loading) {
     return (
       <div className="flex justify-center py-12">
@@ -1085,7 +1145,9 @@ export default function CuentasCobrarPage() {
               ) : (
                 clientDebts.map((client) => {
                   const isExpanded = expandedClients[client.clientId] !== false;
-                  
+                  const clientCommentList = commentsIndex.byClient.get(client.clientId) || [];
+                  const latestClientComment = clientCommentList[0];
+
                   return (
                     <React.Fragment key={client.clientId}>
                       {/* Client Header Row */}
@@ -1134,12 +1196,40 @@ export default function CuentasCobrarPage() {
                         <td className={`px-6 py-4 text-right font-black text-sm ${client.totalSaldo < -0.01 ? "text-emerald-700" : "text-indigo-800"}`}>
                           ${client.totalSaldo.toLocaleString('es-MX', { minimumFractionDigits: 2 })}
                         </td>
-                        <td colSpan={2} className="px-6 py-4">
+                        <td className="px-6 py-4">
                           {client.totalSaldo < -0.01 ? (
                             <span className="inline-flex items-center px-2 py-0.5 rounded-full bg-emerald-100 text-emerald-800 text-[10px] font-bold">Saldo a favor</span>
                           ) : (
                             <span className="inline-flex items-center px-2 py-0.5 rounded-full bg-indigo-100 text-indigo-800 text-[10px] font-bold">Pendiente cobro</span>
                           )}
+                        </td>
+                        <td
+                          className="px-6 py-4 text-right"
+                          onClick={(e) => e.stopPropagation()}
+                        >
+                          <Button
+                            type="button"
+                            variant="ghost"
+                            size="icon"
+                            onClick={() => openCommentsModal(client)}
+                            className={`relative h-7 w-7 shrink-0 ${
+                              clientCommentList.length > 0
+                                ? "text-indigo-700 bg-indigo-50 hover:bg-indigo-100"
+                                : "text-slate-500 hover:text-indigo-700 hover:bg-indigo-50"
+                            }`}
+                            title={
+                              latestClientComment
+                                ? `${clientCommentList.length} comentario(s) · Último: ${latestClientComment.comment}`
+                                : "Agregar comentario de cobranza"
+                            }
+                          >
+                            <MessageSquare className="w-3.5 h-3.5" />
+                            {clientCommentList.length > 0 && (
+                              <span className="absolute -top-1 -right-1 min-w-[14px] h-[14px] px-0.5 rounded-full bg-indigo-600 text-white text-[9px] font-bold leading-[14px] text-center">
+                                {clientCommentList.length}
+                              </span>
+                            )}
+                          </Button>
                         </td>
                       </tr>
 
@@ -1167,6 +1257,34 @@ export default function CuentasCobrarPage() {
                             colorClass = "bg-emerald-100 text-emerald-800 border-emerald-200";
                             icon = <DollarSign className="w-3.5 h-3.5" />;
                           }
+
+                          const docCommentList = commentsIndex.byDocument.get(`${doc.type}:${doc.id}`) || [];
+                          const latestDocComment = docCommentList[0];
+                          const commentButton = (
+                            <Button
+                              type="button"
+                              variant="ghost"
+                              size="icon"
+                              onClick={() => openCommentsModal(client, doc)}
+                              className={`relative h-7 w-7 shrink-0 ${
+                                docCommentList.length > 0
+                                  ? "text-indigo-700 bg-indigo-50 hover:bg-indigo-100"
+                                  : "text-slate-500 hover:text-indigo-700 hover:bg-indigo-50"
+                              }`}
+                              title={
+                                latestDocComment
+                                  ? `${docCommentList.length} comentario(s) en ${doc.number} · Último: ${latestDocComment.comment}`
+                                  : `Agregar comentario de cobranza para ${doc.number}`
+                              }
+                            >
+                              <MessageSquare className="w-3.5 h-3.5" />
+                              {docCommentList.length > 0 && (
+                                <span className="absolute -top-1 -right-1 min-w-[14px] h-[14px] px-0.5 rounded-full bg-indigo-600 text-white text-[9px] font-bold leading-[14px] text-center">
+                                  {docCommentList.length}
+                                </span>
+                              )}
+                            </Button>
+                          );
 
                           return (
                             <tr key={doc.id + "-" + doc.type} className="hover:bg-slate-50/30 transition-colors border-b last:border-b-0 text-slate-600 text-xs">
@@ -1218,7 +1336,8 @@ export default function CuentasCobrarPage() {
                               {/* Acciones */}
                               <td className="px-6 py-3.5 text-right">
                                 {doc.type !== "anticipo" ? (
-                                  <div className="flex justify-end gap-1.5">
+                                  <div className="flex justify-end items-center gap-1.5">
+                                    {commentButton}
                                     <Link href={path} target="_blank">
                                       <Button variant="ghost" size="icon" className="h-7 w-7 text-indigo-600 hover:text-indigo-800 hover:bg-indigo-50 shrink-0" title="Ver Detalles">
                                         <FileText className="w-3.5 h-3.5" />
@@ -1231,11 +1350,14 @@ export default function CuentasCobrarPage() {
                                     </Link>
                                   </div>
                                 ) : (
-                                  <Link href="/anticipos">
-                                    <Button variant="link" className="text-emerald-600 hover:text-emerald-800 text-[10px] p-0 font-bold h-fit">
-                                      Ver anticipos
-                                    </Button>
-                                  </Link>
+                                  <div className="flex justify-end items-center gap-1.5">
+                                    {commentButton}
+                                    <Link href="/anticipos">
+                                      <Button variant="link" className="text-emerald-600 hover:text-emerald-800 text-[10px] p-0 font-bold h-fit">
+                                        Ver anticipos
+                                      </Button>
+                                    </Link>
+                                  </div>
                                 )}
                               </td>
                             </tr>
@@ -1249,6 +1371,13 @@ export default function CuentasCobrarPage() {
           </table>
         </div>
       </div>
+
+      <CollectionCommentsModal
+        isOpen={commentModalOpen}
+        onOpenChange={setCommentModalOpen}
+        target={commentTarget}
+        comments={collectionComments}
+      />
     </div>
   );
 }

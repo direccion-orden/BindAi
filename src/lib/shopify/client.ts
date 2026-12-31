@@ -155,4 +155,8 @@ export class ShopifyClient {
     
     return this.request<{ orders: any[] }>(endpoint);
   }
+
+  async getOrder(orderId: string): Promise<{ order: any }> {
+    return this.request<{ order: any }>(`/orders/${orderId}.json`);
+  }
 }

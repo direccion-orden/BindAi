@@ -2,6 +2,10 @@
 
 import { adminDb, admin } from "@/lib/firebase/admin";
 import { AmazonSPClient, AmazonClientConfig } from "@/lib/amazon/client";
+import {
+  buildAmazonRemissionPayload,
+  buildMarketplacePaymentPayload,
+} from "@/lib/utils/marketplacePayment";
 
 export interface AmazonSettings {
   sellerId: string;
@@ -216,20 +220,65 @@ export async function syncOrdersFromAmazon(
     }
 
     const remisionesCol = adminDb.collection("companies").doc(companyId).collection("remisiones");
+    const paymentsCol = adminDb.collection("companies").doc(companyId).collection("payments");
     const productsCol = adminDb.collection("companies").doc(companyId).collection("products");
     let importedCount = 0;
 
+    const ensureAmazonPaymentDoc = async (remData: Record<string, any>) => {
+      const pay = buildMarketplacePaymentPayload({
+        channel: "amazon",
+        orderId: String(remData.id),
+        remissionData: remData,
+      });
+      if (!pay) return;
+      const payRef = paymentsCol.doc(pay.paymentId);
+      const paySnap = await payRef.get();
+      if (!paySnap.exists) {
+        await payRef.set(pay.data);
+      }
+    };
+
     for (const order of amazonOrders) {
       const orderId = order.AmazonOrderId;
-      
-      // Saltar si el pedido ya existe en remisiones
-      const existingRem = await remisionesCol.doc(orderId).get();
-      if (existingRem.exists) {
-        continue;
-      }
 
       // Evitar procesar pedidos pendientes que aún no están confirmados
       if (order.OrderStatus === "Pending") {
+        continue;
+      }
+
+      const existingRem = await remisionesCol.doc(orderId).get();
+      if (existingRem.exists) {
+        const cur = existingRem.data() || {};
+        const curSt = String(cur.status || "").toLowerCase();
+        const isCancelled = order.OrderStatus === "Canceled";
+        const targetStatus = isCancelled ? "cancelada" : "pagada";
+        if (curSt === "activa" || (isCancelled && curSt !== "cancelada")) {
+          const nowIso = new Date().toISOString();
+          const paidAmount = isCancelled ? 0 : Math.max(Number(cur.paidAmount) || 0, Number(cur.totalAmount) || 0);
+          await existingRem.ref.update({
+            status: targetStatus,
+            paidAmount,
+            paymentStatus: isCancelled ? "canceled" : "paid",
+            paymentMethod: cur.paymentMethod || "Tarjeta de Crédito",
+            updatedAt: nowIso,
+          });
+          if (isCancelled) {
+            const relPays = await paymentsCol.where("documentId", "==", orderId).get();
+            for (const pDoc of relPays.docs) {
+              if (String(pDoc.data()?.status || "").toLowerCase() !== "cancelado") {
+                await pDoc.ref.update({
+                  status: "cancelado",
+                  canceledAt: nowIso,
+                  cancelReason: "Cancelado en Amazon",
+                  updatedAt: nowIso,
+                });
+              }
+            }
+          } else {
+            await ensureAmazonPaymentDoc({ ...cur, id: orderId, status: targetStatus, paidAmount });
+          }
+          importedCount++;
+        }
         continue;
       }
 
@@ -257,31 +306,16 @@ export async function syncOrdersFromAmazon(
         });
       }
 
-      const totalAmount = parseFloat(order.OrderTotal?.Amount || "0");
-      const subtotal = totalAmount; // Para simplificar, o desglosar de los ítems
-
-      const remissionData = {
-        id: orderId,
+      const remissionData = buildAmazonRemissionPayload({
         companyId,
-        remissionNumber: `Amz-${orderId}`,
-        orderId: null,
-        orderNumber: `AMAZON-${orderId}`,
-        clientName: order.BuyerInfo?.BuyerName || order.BuyerEmail || "Cliente Amazon",
+        order,
         items: mappedItems,
-        totalAmount: totalAmount,
-        subtotal: subtotal,
-        tax: 0,
-        paidAmount: order.OrderStatus === "Canceled" ? 0 : totalAmount,
-        paymentStatus: order.OrderStatus === "Canceled" ? "canceled" : "paid",
         locationId: amazonLocationId,
         locationName: amazonLocationName,
-        status: order.OrderStatus === "Canceled" ? "cancelada" : "activa",
-        createdAt: order.PurchaseDate || new Date().toISOString(),
-        createdBy: "Amazon Sync",
-        isAmazonSale: true
-      };
+      });
 
       await remisionesCol.doc(orderId).set(remissionData);
+      await ensureAmazonPaymentDoc(remissionData);
       importedCount++;
 
       // Descontar inventario si está activo

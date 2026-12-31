@@ -32,7 +32,7 @@ export interface MappedTikTokRemision {
     locationId: string;
     locationName: string;
     channelHint: "ecommerce";
-    status: "activa" | "cancelada";
+    status: "pagada" | "cancelada";
     tiktokOrderStatus: string;
     createdAt: string;
     createdBy: string;
@@ -184,7 +184,7 @@ export function mapTikTokOrderToRemision(params: {
       locationId,
       locationName,
       channelHint: "ecommerce",
-      status: isCancelled ? "cancelada" : "activa",
+      status: isCancelled ? "cancelada" : "pagada",
       tiktokOrderStatus: rawStatus || "UNKNOWN",
       createdAt: toIsoFromUnixOrString(order.create_time ?? order.paid_time),
       createdBy: "TikTok Shop Sync",

@@ -9,6 +9,7 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { DenominationCapture, DenominationCounts } from "@/components/pos/DenominationCapture";
 import { usePOS } from "@/context/POSContext";
+import { resolveRemissionStatusAfterRefund } from "@/lib/utils/posReturnStatus";
 
 interface ReturnsModalProps {
   onClose: () => void;
@@ -496,12 +497,18 @@ export function ReturnsModal({ onClose }: ReturnsModalProps) {
         };
       });
 
-      const isFullyRefunded = (remissionData.refundedAmount || 0) + totalRefund >= remissionData.totalAmount - 0.01;
+      const nextStatus = resolveRemissionStatusAfterRefund({
+        totalAmount: remissionData.totalAmount,
+        paidAmount: remissionData.paidAmount,
+        currentRefundedAmount: remissionData.refundedAmount,
+        newRefundAmount: totalRefund,
+        currentStatus: remissionData.status,
+      });
 
       await updateDoc(remissionRef, sanitizeFirestoreData({
         items: updatedRemissionItems,
         refundedAmount: increment(totalRefund),
-        status: isFullyRefunded ? 'cancelada' : 'activa'
+        status: nextStatus
       }));
 
       // 2. Afectar Inventario Físico (Sumar Stock Devuelto en la Variante Correcta)

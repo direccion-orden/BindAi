@@ -2,6 +2,7 @@ import crypto from "node:crypto";
 import { admin, adminDb } from "@/lib/firebase/admin";
 import { TikTokShopClient, type TikTokTokenBundle } from "@/lib/tiktok/client";
 import { mapTikTokOrderToRemision } from "@/lib/tiktok/mapper";
+import { buildMarketplacePaymentPayload } from "@/lib/utils/marketplacePayment";
 
 export interface TikTokSettings {
   appKey: string;
@@ -176,7 +177,22 @@ export async function upsertTikTokOrder(params: {
   const db = getDb();
   const companyRef = db.collection("companies").doc(companyId);
   const remisionesCol = companyRef.collection("remisiones");
+  const paymentsCol = companyRef.collection("payments");
   const productsCol = companyRef.collection("products");
+
+  const ensureTikTokPaymentDoc = async (remData: Record<string, any>) => {
+    const pay = buildMarketplacePaymentPayload({
+      channel: "tiktok",
+      orderId: String(remData.id),
+      remissionData: remData,
+    });
+    if (!pay) return;
+    const payRef = paymentsCol.doc(pay.paymentId);
+    const paySnap = await payRef.get();
+    if (!paySnap.exists) {
+      await payRef.set(pay.data);
+    }
+  };
 
   const orderId = String(order.id || order.order_id || "").trim();
   if (!orderId) return "skipped";
@@ -216,19 +232,36 @@ export async function upsertTikTokOrder(params: {
       existingData.tiktokOrderStatus !== mapped.remissionData.tiktokOrderStatus;
 
     if (statusChanged) {
+      const nowIso = new Date().toISOString();
       await existingSnap.ref.update({
         status: mapped.remissionData.status,
         paidAmount: mapped.remissionData.paidAmount,
         paymentStatus: mapped.remissionData.paymentStatus,
         tiktokOrderStatus: mapped.remissionData.tiktokOrderStatus,
-        updatedAt: new Date().toISOString(),
+        updatedAt: nowIso,
       });
+      if (mapped.isCancelled) {
+        const relPays = await paymentsCol.where("documentId", "==", mapped.orderId).get();
+        for (const pDoc of relPays.docs) {
+          if (String(pDoc.data()?.status || "").toLowerCase() !== "cancelado") {
+            await pDoc.ref.update({
+              status: "cancelado",
+              canceledAt: nowIso,
+              cancelReason: "Cancelado en TikTok Shop",
+              updatedAt: nowIso,
+            });
+          }
+        }
+      } else {
+        await ensureTikTokPaymentDoc({ ...existingData, ...mapped.remissionData });
+      }
       return "updated_status";
     }
     return "skipped";
   }
 
   await remisionesCol.doc(mapped.orderId).set(mapped.remissionData);
+  await ensureTikTokPaymentDoc(mapped.remissionData);
 
   // Deduct stock once on initial import for non-cancelled orders
   if (syncInventory && !mapped.isCancelled && mapped.remissionData.items.length > 0) {

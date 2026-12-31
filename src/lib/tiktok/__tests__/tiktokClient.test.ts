@@ -126,7 +126,7 @@ describe("TikTok Shop Client Signing & Order Mapping", () => {
     assert.equal(paid.remissionData.subtotal, 1000);
     assert.equal(paid.remissionData.tax, 160);
     assert.equal(paid.remissionData.paidAmount, 1160);
-    assert.equal(paid.remissionData.status, "activa");
+    assert.equal(paid.remissionData.status, "pagada");
     assert.equal(paid.remissionData.items.length, 1);
     assert.equal(paid.remissionData.items[0].quantity, 2);
     assert.equal(paid.remissionData.items[0].productId, "prod-org-101");

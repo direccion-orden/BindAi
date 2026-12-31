@@ -1,6 +1,12 @@
 import { NextRequest, NextResponse } from "next/server";
 import crypto from "crypto";
 import { adminDb, admin } from "@/lib/firebase/admin";
+import {
+  buildShopifyPaymentPayload,
+  buildShopifyRemissionPayload,
+  computeShopifyOrderPaymentState,
+  resolveShopifyLocation,
+} from "@/lib/shopify/orderMapper";
 
 async function findExistingProductDoc(
   productsCol: any,
@@ -136,6 +142,76 @@ export async function POST(req: NextRequest) {
 
     const productsCol = adminDb.collection("companies").doc(companyId).collection("products");
     const remisionesCol = adminDb.collection("companies").doc(companyId).collection("remisiones");
+    const paymentsCol = adminDb.collection("companies").doc(companyId).collection("payments");
+
+    const upsertPaymentDocIfPaid = async (remissionData: Record<string, any>) => {
+      const pay = buildShopifyPaymentPayload(remissionData);
+      if (!pay) return;
+      const payRef = paymentsCol.doc(pay.paymentId);
+      const paySnap = await payRef.get();
+      if (!paySnap.exists) {
+        await payRef.set(pay.data);
+        console.log(`[Shopify Webhook] Created payment ${pay.paymentId} for ${remissionData.remissionNumber}`);
+      }
+    };
+
+    const deductInventoryForOrder = async (orderId: string, orderNumber: unknown, lineItems: any[]) => {
+      if (!settings.syncInventory || !Array.isArray(lineItems)) return;
+      for (const item of lineItems) {
+        if (!item.product_id || !item.variant_id) continue;
+
+        const prodIdStr = item.product_id.toString();
+        const variantIdStr = item.variant_id.toString();
+        const quantity = item.quantity || 1;
+
+        const prodRef = await findProductRefByShopifyId(productsCol, prodIdStr);
+
+        if (prodRef) {
+          const prodSnap = await prodRef.get();
+          if (prodSnap.exists) {
+            const productData = prodSnap.data() || {};
+            const variants = productData.variants || [];
+
+            let variantFound = false;
+            const updatedVariants = variants.map((v: any) => {
+              if (v.id === variantIdStr) {
+                variantFound = true;
+                return {
+                  ...v,
+                  stock: Math.max(0, (v.stock || 0) - quantity),
+                };
+              }
+              return v;
+            });
+
+            if (variantFound) {
+              await prodRef.update({
+                variants: updatedVariants,
+                salesCount: admin.firestore.FieldValue.increment(quantity),
+              });
+              console.log(`[Shopify Webhook] Deducted stock of variant ID: ${variantIdStr} by: ${quantity}`);
+
+              const movId = crypto.randomUUID();
+              await adminDb
+                .collection("companies")
+                .doc(companyId)
+                .collection("inventory_movements")
+                .doc(movId)
+                .set({
+                  id: movId,
+                  productId: prodRef.id,
+                  variantId: variantIdStr,
+                  type: "OUT",
+                  quantity: quantity,
+                  reason: `Venta Shopify #${orderNumber}`,
+                  referenceId: orderId,
+                  createdAt: new Date().toISOString(),
+                });
+            }
+          }
+        }
+      }
+    };
 
     // 2. Handle Shopify topics
     if (topic === "products/create" || topic === "products/update") {
@@ -214,125 +290,92 @@ export async function POST(req: NextRequest) {
         console.log(`[Shopify Webhook] Product delete skipped - not found for Shopify ID: ${prodId}`);
       }
 
-    } else if (topic === "orders/create") {
+    } else if (topic === "orders/create" || topic === "orders/paid") {
       if (!settings.syncOrders) {
         return NextResponse.json({ message: "Order sync is disabled" }, { status: 200 });
       }
 
       const orderId = payload.id.toString();
       const orderNumber = payload.order_number || payload.number;
-
-      // Check if order already exists to avoid duplicate entries
-      const existingRem = await remisionesCol.doc(orderId).get();
-      if (existingRem.exists) {
-        return NextResponse.json({ message: "Order already processed" }, { status: 200 });
-      }
-
-      // Resolve locationId using mappings
-      let locationId = "shopify";
-      let locationName = "eCOMMERCE";
-
-      const mappingKeys = Object.keys(settings.locationMappings || {});
-      if (mappingKeys.length > 0) {
-        // Try to get location_id from payload, otherwise use the first mapping
-        const shopifyLocId = payload.location_id?.toString() || mappingKeys[0];
-        const mappedId = settings.locationMappings[shopifyLocId];
-        if (mappedId) {
-          locationId = mappedId;
-        }
-      }
-
-      // Map to Remision schema
-      const remissionData = {
-        id: orderId,
-        remissionNumber: `Ecom-${orderNumber}`,
-        orderId: null,
-        orderNumber: `SHOPIFY-${orderNumber}`,
-        clientName: payload.customer 
-          ? `${payload.customer.first_name || ""} ${payload.customer.last_name || ""}`.trim() 
-          : "Cliente Shopify",
-        items: (payload.line_items || []).map((item: any) => ({
-          productId: item.product_id?.toString() || "",
-          variantId: item.variant_id?.toString() || "",
-          productName: item.name || item.title || "",
-          variantTitle: item.variant_title || "",
-          quantity: item.quantity || 1,
-          unitPrice: parseFloat(item.price) || 0,
-          discountPercentage: 0,
-          imageUrl: ""
-        })),
-        totalAmount: parseFloat(payload.total_price) || 0,
-        subtotal: parseFloat(payload.subtotal_price) || 0,
-        tax: parseFloat(payload.total_tax) || 0,
-        paidAmount: payload.financial_status === "paid" ? parseFloat(payload.total_price) : 0,
+      const { locationId, locationName } = resolveShopifyLocation(settings.locationMappings, payload.location_id);
+      const remissionData = buildShopifyRemissionPayload(payload, {
         locationId,
         locationName,
-        status: "activa",
-        createdAt: payload.created_at || new Date().toISOString(),
         createdBy: "Shopify Webhook",
-        isShopifySale: true
-      };
+      });
+
+      const existingRem = await remisionesCol.doc(orderId).get();
+      if (existingRem.exists) {
+        if (topic === "orders/create") {
+          return NextResponse.json({ message: "Order already processed" }, { status: 200 });
+        }
+        const existingData = existingRem.data() || {};
+        if (String(existingData.status || "").toLowerCase() === "cancelada") {
+          return NextResponse.json({ message: "Order is cancelled in ERP" }, { status: 200 });
+        }
+        const payState = computeShopifyOrderPaymentState({
+          ...payload,
+          financial_status: payload.financial_status || "paid",
+        });
+        const mergedRem = {
+          ...existingData,
+          id: orderId,
+          paidAmount: Math.max(Number(existingData.paidAmount) || 0, payState.paidAmount || payState.totalAmount),
+          paymentStatus: "paid",
+          paymentMethod: payState.paymentMethod,
+          status: existingData.status === "facturada" ? "facturada" : "pagada",
+          updatedAt: new Date().toISOString(),
+        };
+        await remisionesCol.doc(orderId).update({
+          paidAmount: mergedRem.paidAmount,
+          paymentStatus: mergedRem.paymentStatus,
+          paymentMethod: mergedRem.paymentMethod,
+          status: mergedRem.status,
+          updatedAt: mergedRem.updatedAt,
+        });
+        await upsertPaymentDocIfPaid(mergedRem);
+        console.log(`[Shopify Webhook] Marked Shopify order paid: SHOPIFY-${orderNumber}`);
+        return NextResponse.json({ success: true }, { status: 200 });
+      }
 
       await remisionesCol.doc(orderId).set(remissionData);
-      console.log(`[Shopify Webhook] Saved Shopify order: SHOPIFY-${orderNumber} in remisiones`);
+      await upsertPaymentDocIfPaid(remissionData);
+      console.log(`[Shopify Webhook] Saved Shopify order: SHOPIFY-${orderNumber} (${remissionData.status}) in remisiones`);
 
-      // Deduct inventory stock if syncInventory is active
-      if (settings.syncInventory && payload.line_items) {
-        for (const item of payload.line_items) {
-          if (!item.product_id || !item.variant_id) continue;
+      await deductInventoryForOrder(orderId, orderNumber, payload.line_items);
 
-          const prodIdStr = item.product_id.toString();
-          const variantIdStr = item.variant_id.toString();
-          const quantity = item.quantity || 1;
+    } else if (topic === "orders/cancelled") {
+      if (!settings.syncOrders) {
+        return NextResponse.json({ message: "Order sync is disabled" }, { status: 200 });
+      }
 
-          const prodRef = await findProductRefByShopifyId(productsCol, prodIdStr);
-
-          if (prodRef) {
-            const prodSnap = await prodRef.get();
-            if (prodSnap.exists) {
-              const productData = prodSnap.data() || {};
-              const variants = productData.variants || [];
-              
-              let variantFound = false;
-              const updatedVariants = variants.map((v: any) => {
-                if (v.id === variantIdStr) {
-                  variantFound = true;
-                  return {
-                    ...v,
-                    stock: Math.max(0, (v.stock || 0) - quantity)
-                  };
-                }
-                return v;
-              });
-
-              if (variantFound) {
-                await prodRef.update({ 
-                  variants: updatedVariants,
-                  salesCount: admin.firestore.FieldValue.increment(quantity)
-                });
-                console.log(`[Shopify Webhook] Deducted stock of variant ID: ${variantIdStr} by: ${quantity}`);
-
-                // Log inventory movement
-                const movId = crypto.randomUUID();
-                await adminDb
-                  .collection("companies")
-                  .doc(companyId)
-                  .collection("inventory_movements")
-                  .doc(movId)
-                  .set({
-                    id: movId,
-                    productId: prodRef.id,
-                    variantId: variantIdStr,
-                    type: "OUT",
-                    quantity: quantity,
-                    reason: `Venta Shopify #${orderNumber}`,
-                    referenceId: orderId,
-                    createdAt: new Date().toISOString()
-                  });
-              }
-            }
+      const orderId = payload.id.toString();
+      const existingRem = await remisionesCol.doc(orderId).get();
+      if (existingRem.exists) {
+        const nowIso = new Date().toISOString();
+        const cancelReason = payload.cancel_reason
+          ? `Cancelado en Shopify (${payload.cancel_reason})`
+          : "Cancelado en Shopify";
+        await remisionesCol.doc(orderId).update({
+          status: "cancelada",
+          paymentStatus: "cancelled",
+          paidAmount: 0,
+          canceledAt: payload.cancelled_at || nowIso,
+          cancelReason,
+          updatedAt: nowIso,
+        });
+        const relPays = await paymentsCol.where("documentId", "==", orderId).get();
+        for (const pDoc of relPays.docs) {
+          if (String(pDoc.data()?.status || "").toLowerCase() !== "cancelado") {
+            await pDoc.ref.update({
+              status: "cancelado",
+              canceledAt: nowIso,
+              cancelReason,
+              updatedAt: nowIso,
+            });
           }
         }
+        console.log(`[Shopify Webhook] Cancelled Shopify order ${orderId} and active payments`);
       }
     }
 

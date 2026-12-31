@@ -2,6 +2,11 @@
 
 import { adminDb, admin } from "@/lib/firebase/admin";
 import { ShopifyClient } from "@/lib/shopify/client";
+import {
+  buildShopifyPaymentPayload,
+  buildShopifyRemissionPayload,
+  resolveShopifyLocation,
+} from "@/lib/shopify/orderMapper";
 
 export interface ShopifySettings {
   shopName: string;
@@ -143,7 +148,9 @@ export async function registerShopifyWebhooksAction(
       { topic: "products/create", path: "/api/webhooks/shopify" },
       { topic: "products/update", path: "/api/webhooks/shopify" },
       { topic: "products/delete", path: "/api/webhooks/shopify" },
-      { topic: "orders/create", path: "/api/webhooks/shopify" }
+      { topic: "orders/create", path: "/api/webhooks/shopify" },
+      { topic: "orders/paid", path: "/api/webhooks/shopify" },
+      { topic: "orders/cancelled", path: "/api/webhooks/shopify" }
     ];
 
     // Get current registered webhooks to avoid duplicates
@@ -513,70 +520,55 @@ export async function syncOrdersFromShopify(
     }
 
     const remisionesCol = adminDb.collection("companies").doc(companyId).collection("remisiones");
+    const paymentsCol = adminDb.collection("companies").doc(companyId).collection("payments");
     let importedCount = 0;
 
     for (const payload of shopifyOrders) {
       const orderId = payload.id.toString();
-      const orderNumber = payload.order_number || payload.number;
+      const { locationId, locationName } = resolveShopifyLocation(settings.locationMappings, payload.location_id);
+      const remissionData = buildShopifyRemissionPayload(payload, {
+        companyId,
+        locationId,
+        locationName,
+        createdBy: "Manual Sync",
+      });
+      const pay = buildShopifyPaymentPayload(remissionData);
 
       // Check if order already exists
       const existingRem = await remisionesCol.doc(orderId).get();
       if (existingRem.exists) {
+        const cur = existingRem.data() || {};
+        const curSt = String(cur.status || "").toLowerCase();
+        if (curSt === "activa" && (remissionData.status === "pagada" || remissionData.status === "cancelada")) {
+          const nowIso = new Date().toISOString();
+          await remisionesCol.doc(orderId).update({
+            status: remissionData.status,
+            paidAmount: remissionData.paidAmount,
+            paymentStatus: remissionData.paymentStatus,
+            paymentMethod: remissionData.paymentMethod,
+            ...(remissionData.canceledAt ? { canceledAt: remissionData.canceledAt, cancelReason: remissionData.cancelReason } : {}),
+            updatedAt: nowIso,
+          });
+          if (pay) {
+            const payRef = paymentsCol.doc(pay.paymentId);
+            const paySnap = await payRef.get();
+            if (!paySnap.exists) {
+              await payRef.set(pay.data);
+            }
+          }
+          importedCount++;
+        }
         continue;
       }
 
-      // Map to Remision schema (same logic as webhook)
-      const totalPrice = parseFloat(payload.total_price || "0");
-      const totalOutstanding = parseFloat(payload.total_outstanding || "0");
-      const paidAmount = Math.max(0, totalPrice - totalOutstanding);
-
-      // Resolve locationId using mappings
-      let locationId = "shopify";
-      let locationName = "eCOMMERCE";
-
-      const mappingKeys = Object.keys(settings.locationMappings || {});
-      if (mappingKeys.length > 0) {
-        // Try to get location_id from payload, otherwise use the first mapping
-        const shopifyLocId = payload.location_id?.toString() || mappingKeys[0];
-        const mappedId = settings.locationMappings[shopifyLocId];
-        if (mappedId) {
-          locationId = mappedId;
+      await remisionesCol.doc(orderId).set(remissionData);
+      if (pay) {
+        const payRef = paymentsCol.doc(pay.paymentId);
+        const paySnap = await payRef.get();
+        if (!paySnap.exists) {
+          await payRef.set(pay.data);
         }
       }
-
-      const remissionData: any = {
-        id: orderId,
-        companyId,
-        remissionNumber: `Ecom-${orderNumber}`,
-        orderId: null,
-        orderNumber: `SHOPIFY-${orderNumber}`,
-        clientName: payload.customer 
-          ? `${payload.customer.first_name || ""} ${payload.customer.last_name || ""}`.trim() 
-          : "Cliente Shopify",
-        items: (payload.line_items || []).map((item: any) => ({
-          productId: item.product_id?.toString() || "",
-          variantId: item.variant_id?.toString() || "",
-          productName: item.name || item.title || "",
-          variantTitle: item.variant_title || "",
-          quantity: item.quantity || 1,
-          unitPrice: parseFloat(item.price) || 0,
-          discountPercentage: 0,
-          imageUrl: ""
-        })),
-        totalAmount: totalPrice,
-        subtotal: parseFloat(payload.subtotal_price) || 0,
-        tax: parseFloat(payload.total_tax) || 0,
-        paidAmount: paidAmount,
-        paymentStatus: payload.financial_status === "paid" ? "paid" : (paidAmount > 0 ? "partial" : "pending"),
-        locationId,
-        locationName,
-        status: "activa",
-        createdAt: payload.created_at || new Date().toISOString(),
-        createdBy: "Manual Sync",
-        isShopifySale: true
-      };
-
-      await remisionesCol.doc(orderId).set(remissionData);
       importedCount++;
 
       // Deduct inventory stock if syncInventory is active
